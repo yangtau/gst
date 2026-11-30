@@ -29,6 +29,8 @@ type Host struct {
 	Port            string
 	User            string
 	IdentityFiles   []string      // candidate private keys in ssh's order
+	IdentityAgent   string        // socket of the ssh-agent to ask for keys; empty for none
+	IdentitiesOnly  bool          // offer only the agent's keys that IdentityFiles name
 	KnownHostsFiles []string      // user files, then global files
 	ConnectTimeout  time.Duration // zero when unset
 }
@@ -79,7 +81,7 @@ func sshMessage(stderr string) string {
 
 // parse reads "ssh -G" output, one lowercase "keyword value" per line.
 func parse(out []byte, home string) (Host, error) {
-	var h Host
+	h := Host{IdentityAgent: os.Getenv("SSH_AUTH_SOCK")}
 	var userKnownHosts, globalKnownHosts []string
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	for scanner.Scan() {
@@ -94,6 +96,10 @@ func parse(out []byte, home string) (Host, error) {
 			h.User = value
 		case "identityfile":
 			h.IdentityFiles = append(h.IdentityFiles, expandHome(value, home))
+		case "identityagent":
+			h.IdentityAgent = identityAgent(value, home)
+		case "identitiesonly":
+			h.IdentitiesOnly = value == "yes"
 		case "userknownhostsfile":
 			userKnownHosts = expandAll(value, home)
 		case "globalknownhostsfile":
@@ -118,6 +124,20 @@ func parse(out []byte, home string) (Host, error) {
 	}
 	h.KnownHostsFiles = append(userKnownHosts, globalKnownHosts...)
 	return h, nil
+}
+
+// identityAgent reads IdentityAgent as ssh does: none, the name of an
+// environment variable, or a path.
+func identityAgent(value, home string) string {
+	switch {
+	case value == "none":
+		return ""
+	case value == "SSH_AUTH_SOCK":
+		return os.Getenv(value)
+	case strings.HasPrefix(value, "$"):
+		return os.Getenv(value[1:])
+	}
+	return expandHome(value, home)
 }
 
 func seconds(value string) (time.Duration, error) {

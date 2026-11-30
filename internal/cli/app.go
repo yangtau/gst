@@ -198,6 +198,8 @@ func (a *app) options(ctx context.Context, l *config.Link) (sshconn.Options, err
 		Server:          host.Address(),
 		User:            host.User,
 		IdentityFiles:   host.IdentityFiles,
+		IdentityAgent:   host.IdentityAgent,
+		IdentitiesOnly:  host.IdentitiesOnly,
 		KnownHostsFiles: host.KnownHostsFiles,
 		ConnectTimeout:  cmp.Or(host.ConnectTimeout, sshconn.DefaultConnectTimeout),
 	}, nil

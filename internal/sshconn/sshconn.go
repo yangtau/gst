@@ -1,9 +1,9 @@
 // Package sshconn opens the SSH connections that carry gst links: it
-// authenticates with keys that need no passphrase, accepts only host keys
-// that known_hosts records, and runs a command on the server. It sends no
-// keepalives of its own: the link above sends frames both ways, and tells
-// a dead connection by their absence. Its errors omit addresses, users, and paths, so
-// that they are safe to log; Check, which is for the user to read,
+// authenticates with keys that need no passphrase and with an ssh-agent's,
+// accepts only host keys that known_hosts records, and runs a command on
+// the server. It sends no keepalives of its own: the link above sends
+// frames both ways, and tells a dead connection by their absence. Its
+// errors omit addresses, users, and paths, so that they are safe to log; Check, which is for the user to read,
 // reports them.
 package sshconn
 
@@ -26,6 +26,8 @@ type Options struct {
 	Server          string        // host:port of the SSH server
 	User            string        // remote login user
 	IdentityFiles   []string      // private keys to offer; missing and passphrase-protected ones are skipped
+	IdentityAgent   string        // socket of an ssh-agent whose keys to offer too; empty for none
+	IdentitiesOnly  bool          // offer only the agent's keys that IdentityFiles name
 	KnownHostsFiles []string      // host key databases; missing files are skipped
 	ConnectTimeout  time.Duration // bounds the TCP connect and the SSH handshake
 }
@@ -66,11 +68,12 @@ var errClosed = errors.New("SSH connection closed")
 // Dial connects and logs in to the server. Cancelling ctx aborts the
 // connection attempt and, later, closes the connection.
 func Dial(ctx context.Context, opts Options) (*Conn, error) {
-	clientConfig, err := newClientConfig(opts)
+	clientConfig, closeAgent, err := newClientConfig(opts)
 	if err != nil {
 		return nil, err
 	}
 	client, took, err := dial(ctx, opts.Server, clientConfig, opts.ConnectTimeout)
+	closeAgent()
 	if err != nil {
 		return nil, err
 	}

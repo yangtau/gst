@@ -11,6 +11,7 @@ import (
 )
 
 func TestParse(t *testing.T) {
+	t.Setenv("SSH_AUTH_SOCK", "")
 	out := `user tunnel
 hostname ssh.example.com
 port 2200
@@ -37,6 +38,28 @@ proxycommand none
 	}
 	if got.Address() != "ssh.example.com:2200" {
 		t.Fatal(got.Address())
+	}
+}
+
+func TestParseIdentityAgent(t *testing.T) {
+	t.Setenv("SSH_AUTH_SOCK", "/run/agent.sock")
+	t.Setenv("MY_AGENT", "/run/my.sock")
+	base := "user u\nhostname h\nport 22\n"
+	for out, want := range map[string]string{
+		base:                                      "/run/agent.sock",
+		base + "identityagent none\n":             "",
+		base + "identityagent SSH_AUTH_SOCK\n":    "/run/agent.sock",
+		base + "identityagent $MY_AGENT\n":        "/run/my.sock",
+		base + "identityagent ~/agent.sock\n":     "/home/u/agent.sock",
+		base + "identityagent /keys/agent.sock\n": "/keys/agent.sock",
+	} {
+		h, err := parse([]byte(out), "/home/u")
+		if err != nil || h.IdentityAgent != want || h.IdentitiesOnly {
+			t.Errorf("parse(%q) = %+v, %v; want IdentityAgent %q", out, h, err, want)
+		}
+	}
+	if h, _ := parse([]byte(base+"identitiesonly yes\n"), "/home/u"); !h.IdentitiesOnly {
+		t.Error("identitiesonly yes ignored")
 	}
 }
 

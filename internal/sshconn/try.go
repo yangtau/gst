@@ -48,12 +48,8 @@ var firstHostKeys = []string{
 // otherwise what failed. Like Check's, and unlike Dial's, its errors may
 // name the server.
 func Try(ctx context.Context, opts Options) error {
-	var signers []ssh.Signer
-	for _, id := range loadIdentities(opts.IdentityFiles) {
-		if id.signer != nil {
-			signers = append(signers, id.signer)
-		}
-	}
+	signers, closeAgent := allSigners(opts)
+	defer closeAgent()
 	if len(signers) == 0 {
 		return errors.New("this machine has no usable key")
 	}

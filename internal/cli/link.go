@@ -28,14 +28,14 @@ after failures.
 user@host, or ssh://user@host:port. ssh options after -- go with it, such
 as -p 2222 or -i ~/.ssh/key. gst resolves both with "ssh -G" each time the
 link connects, so the link follows HostName, Port, User, IdentityFile,
-known_hosts files, and ConnectTimeout. ProxyJump, ProxyCommand, and
+IdentityAgent, IdentitiesOnly, known_hosts files, and ConnectTimeout. ProxyJump, ProxyCommand, and
 HostKeyAlias are not supported.
 
 The other machine needs gst up run there, with a gst of the same protocol
 (see gst version). gst never sets up another machine; until then the
 link waits, and connects by itself after gst up there. This machine needs
-a private key without a passphrase for it, and the server's host key in
-known_hosts. gst checks both before it saves the link.
+a private key without a passphrase for it, or an ssh-agent that holds
+one, and the server's host key in known_hosts. gst checks both before it saves the link.
 
 Adding a destination again replaces its ssh options. gst add also brings
 back a machine that was removed from the network, from either end.`,

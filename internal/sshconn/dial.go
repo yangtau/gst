@@ -11,31 +11,103 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 // newClientConfig authenticates with every usable identity and verifies
-// the server strictly against the known_hosts files.
-func newClientConfig(opts Options) (*ssh.ClientConfig, error) {
-	var signers []ssh.Signer
-	for _, id := range loadIdentities(opts.IdentityFiles) {
-		if id.signer != nil {
-			signers = append(signers, id.signer)
-		}
-	}
+// the server strictly against the known_hosts files. close ends the
+// connection to the agent once the login is over.
+func newClientConfig(opts Options) (config *ssh.ClientConfig, close func(), err error) {
+	signers, close := allSigners(opts)
 	if len(signers) == 0 {
-		return nil, errors.New("no usable identity")
+		return nil, nil, errors.New("no usable identity")
 	}
 	hostKeyCallback, _, err := loadKnownHosts(opts.KnownHostsFiles)
 	if err != nil {
-		return nil, errors.New("known hosts load failed")
+		close()
+		return nil, nil, errors.New("known hosts load failed")
 	}
 	return &ssh.ClientConfig{
 		User:              opts.User,
 		Auth:              []ssh.AuthMethod{ssh.PublicKeys(signers...)},
 		HostKeyCallback:   hostKeyCallback,
 		HostKeyAlgorithms: knownHostKeyAlgorithms(hostKeyCallback, opts.Server),
-	}, nil
+	}, close, nil
+}
+
+// allSigners returns the keys to offer: those of the usable identity
+// files, then the agent's. The agent's sign over the connection to it,
+// which close ends.
+func allSigners(opts Options) (signers []ssh.Signer, close func()) {
+	for _, id := range loadIdentities(opts.IdentityFiles) {
+		if id.signer != nil {
+			signers = append(signers, id.signer)
+		}
+	}
+	fromAgent, conn, _ := agentSigners(opts)
+	if conn == nil {
+		return signers, func() {}
+	}
+	return append(signers, fromAgent...), func() { conn.Close() }
+}
+
+// agentSigners returns the keys of the agent at opts.IdentityAgent, with
+// IdentitiesOnly only those that the identity files name, and the
+// connection that they sign over, which the caller closes. Without keys,
+// it returns no connection, and problem says why, unless there is no agent.
+func agentSigners(opts Options) (signers []ssh.Signer, conn net.Conn, problem string) {
+	if opts.IdentityAgent == "" {
+		return nil, nil, ""
+	}
+	conn, err := net.DialTimeout("unix", opts.IdentityAgent, opts.ConnectTimeout)
+	if err != nil {
+		return nil, nil, "does not answer"
+	}
+	// Signing may wait for the user to confirm; the login waits as long.
+	conn.SetDeadline(time.Now().Add(opts.ConnectTimeout))
+	all, err := agent.NewClient(conn).Signers()
+	if err != nil {
+		conn.Close()
+		return nil, nil, "does not answer"
+	}
+	named := namedKeys(opts.IdentityFiles)
+	for _, s := range all {
+		if !opts.IdentitiesOnly || named[string(s.PublicKey().Marshal())] {
+			signers = append(signers, s)
+		}
+	}
+	switch {
+	case len(signers) > 0:
+		return signers, conn, ""
+	case opts.IdentitiesOnly && len(all) > 0:
+		problem = "holds none of the keys that IdentityFile names"
+	default:
+		problem = "holds no keys"
+	}
+	conn.Close()
+	return nil, nil, problem
+}
+
+// namedKeys returns the public keys that the identity files name, as ssh
+// finds them for IdentitiesOnly: in the file, a private or public key, or
+// in the file with .pub added.
+func namedKeys(paths []string) map[string]bool {
+	keys := map[string]bool{}
+	for _, path := range paths {
+		for _, file := range []string{path, path + ".pub"} {
+			data, err := os.ReadFile(file)
+			if err != nil {
+				continue
+			}
+			if key, _, _, _, err := ssh.ParseAuthorizedKey(data); err == nil {
+				keys[string(key.Marshal())] = true
+			} else if signer, err := ssh.ParsePrivateKey(data); err == nil {
+				keys[string(signer.PublicKey().Marshal())] = true
+			}
+		}
+	}
+	return keys
 }
 
 // identity is a candidate private key file. Exactly one of signer and

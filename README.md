@@ -59,7 +59,7 @@ Install gst on every machine. `gst up` puts a link to it at `~/.local/state/gst/
 
 gst runs in the background, where it cannot type a passphrase or confirm an unknown host key. For each machine you link to, you need:
 
-1. **A private key without a passphrase**, authorized on that machine. A dedicated key is best:
+1. **A private key without a passphrase, or an ssh-agent that holds one**, authorized on that machine. A dedicated key is best:
 
    ```bash
    ssh-keygen -t ed25519 -N '' -f ~/.ssh/gst_ed25519
@@ -74,6 +74,8 @@ gst runs in the background, where it cannot type a passphrase or confirm an unkn
      User user
      IdentityFile ~/.ssh/gst_ed25519
    ```
+
+   To use an ssh-agent instead, such as Secretive or 1Password, name its socket with `IdentityAgent`; see [ssh configuration](#ssh-configuration).
 
    Or skip the entry and give the destination to `gst add`, such as `user@ssh.example.com`, with ssh options after `--`, such as `gst add ssh.example.com -- -p 2222 -i ~/.ssh/gst_ed25519`. All SSH settings (address, user, key, known_hosts, timeouts) come from `~/.ssh/config` and those options; see [ssh configuration](#ssh-configuration).
 
@@ -212,7 +214,7 @@ The commands, in the order of `gst --help`. How to name a machine is described i
 | `gst down [--yes]` | Undo `gst up`: stop gst and remove its service and the network helper; other machines cannot link to this one |
 | `gst version` | Show the gst release, commit, protocol, and network helper version |
 
-`destination` is `host`, `user@host`, or `ssh://user@host:port`. ssh options after `--` go with it, such as `-p 2222` or `-i ~/.ssh/gst_ed25519`; everything else about the SSH connection comes from your ssh configuration (see [ssh configuration](#ssh-configuration)). A machine links to a destination once; adding it again replaces its ssh options. `gst add` checks first that a usable key without a passphrase exists and that known_hosts records the server, and saves nothing if not. It then says what happened: `Added devbox to the network: 10.87.61.7, devbox.gst.`, `Joined the network through devbox: 10.87.61.7, devbox.gst.` (when this machine was alone and devbox was in a network), `devbox is already in the network; this machine now also links to it.`, or `Changed this machine's link to devbox.`
+`destination` is `host`, `user@host`, or `ssh://user@host:port`. ssh options after `--` go with it, such as `-p 2222` or `-i ~/.ssh/gst_ed25519`; everything else about the SSH connection comes from your ssh configuration (see [ssh configuration](#ssh-configuration)). A machine links to a destination once; adding it again replaces its ssh options. `gst add` checks first that a usable key without a passphrase or an ssh-agent with a key exists and that known_hosts records the server, and saves nothing if not. It then says what happened: `Added devbox to the network: 10.87.61.7, devbox.gst.`, `Joined the network through devbox: 10.87.61.7, devbox.gst.` (when this machine was alone and devbox was in a network), `devbox is already in the network; this machine now also links to it.`, or `Changed this machine's link to devbox.`
 
 `gst remove` says which machines reached the network only through the removed one; they stay offline until they link to another machine. On a removed machine, `gst status` says who removed it and when.
 
@@ -241,6 +243,8 @@ A link has no SSH settings of its own beyond the options given to `gst add` afte
 | --- | --- | --- |
 | `HostName`, `Port`, `User` | Address and login user | ssh's defaults |
 | `IdentityFile` | Private keys, tried in order; missing or passphrase-protected ones are skipped | ssh's default key list |
+| `IdentityAgent` | The ssh-agent whose keys are tried after them | `SSH_AUTH_SOCK` |
+| `IdentitiesOnly` | Only the agent's keys that `IdentityFile` names, by the key or its `.pub` file | `no` |
 | `UserKnownHostsFile`, `GlobalKnownHostsFile` | Host key verification | ssh's default files |
 | `ConnectTimeout` | Connect and login timeout | 15 seconds |
 
@@ -248,7 +252,7 @@ gst checks a running link itself: each side sends something every 15 seconds, an
 
 Limitations:
 
-- Only private keys without a passphrase work; ssh-agent is not used.
+- Private keys with a passphrase are skipped; put them in an ssh-agent instead. The agent is asked from the background, where `SSH_AUTH_SOCK` may differ from your shell's (a systemd user service does not see the one your login shell starts), so name it with `IdentityAgent` unless the system sets it for every program, as macOS does. An agent that asks you to confirm each use, such as with Touch ID, asks every time a link connects; signing must finish within `ConnectTimeout`. For unattended reconnection, including while the screen is locked, use an agent and key policy that permit signing then.
 - known_hosts is checked strictly; unknown hosts are never accepted.
 - `ProxyJump`, `ProxyCommand`, and `HostKeyAlias` are not supported for links. To reach a machine behind another, run gst on both and link through the one in front.
 
@@ -362,7 +366,8 @@ Work from the outside in: `gst status` shows whether the machine can be reached 
 
 | Symptom | Fix |
 | --- | --- |
-| `no usable key`, or a key is `passphrase-protected` | Create a key without a passphrase as in [Before you start](#before-you-start), and name it with `IdentityFile` in `~/.ssh/config` |
+| `no usable key`, or a key is `passphrase-protected` | Create a key without a passphrase as in [Before you start](#before-you-start), and name it with `IdentityFile` in `~/.ssh/config`, or add the key to an ssh-agent |
+| `the agent at ... does not answer` or `holds no keys` | Start the agent or add a key to it; check the socket that `IdentityAgent` names |
 | `no host key for ...` | Connect once with `ssh <host>` to record the host key |
 | Host key mismatch | Once you have confirmed the machine's key really changed, run `ssh-keygen -R <host>` and connect once with `ssh` |
 | A link is `down` with an error from the other gst, such as command not found | `gst up` has not run there with the gst you installed. Run it there, for example `ssh -t <destination> ~/.nix-profile/bin/gst up`; the link connects by itself |

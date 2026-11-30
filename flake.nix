@@ -31,7 +31,7 @@
             version = builtins.head (builtins.match ".*const Release = \"([^\"]+)\".*"
               (builtins.readFile ./internal/version/version.go));
             src = pkgs.lib.cleanSource ./.;
-            vendorHash = "sha256-zwAyWDXDhSUMT+4/aL/hVOTk2X42qbBqF2wfQWL9HZE=";
+            vendorHash = "sha256-zfplHMOGWQ2shig33Eb8ptp2e/s19AcgYbjzBX0NUmQ=";
             subPackages = [ "cmd/gst" ];
             # cleanSource drops .git, so Go cannot stamp the commit.
             ldflags =

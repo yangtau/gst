@@ -59,7 +59,7 @@ helper: 1
 
 gst 在后台运行，不能输入口令，也不能确认未知的主机密钥。对于你要 link 的每台机器，需要：
 
-1. **一个没有口令的私钥**，并已授权到那台机器上。建议单独创建一个：
+1. **一个没有口令的私钥，或持有私钥的 ssh-agent**，并已授权到那台机器上。建议单独创建一个：
 
    ```bash
    ssh-keygen -t ed25519 -N '' -f ~/.ssh/gst_ed25519
@@ -74,6 +74,8 @@ gst 在后台运行，不能输入口令，也不能确认未知的主机密钥�
      User user
      IdentityFile ~/.ssh/gst_ed25519
    ```
+
+   要改用 ssh-agent（例如 Secretive 或 1Password），用 `IdentityAgent` 指定它的 socket，见 [ssh 配置](#ssh-配置)。
 
    也可以不写这一项，直接把目标地址交给 `gst add`，例如 `user@ssh.example.com`，ssh 选项写在 `--` 之后，例如 `gst add ssh.example.com -- -p 2222 -i ~/.ssh/gst_ed25519`。所有 SSH 设置（地址、用户、私钥、known_hosts、超时）都来自 `~/.ssh/config` 和这些选项，见 [ssh 配置](#ssh-配置)。
 
@@ -212,7 +214,7 @@ unexpose 或停止 gst 会关闭其连接。gst IP 变化时会关闭旧连接�
 | `gst down [--yes]` | 撤销 `gst up`：停止 gst，删除它的服务和 network helper；其他机器不能 link 到本机 |
 | `gst version` | 显示 gst 的发布版本、commit、协议版本和 network helper 版本 |
 
-`destination` 是 `host`、`user@host` 或 `ssh://user@host:port`。ssh 选项写在 `--` 之后，例如 `-p 2222` 或 `-i ~/.ssh/gst_ed25519`；SSH 连接的其他设置都来自你的 ssh 配置（见 [ssh 配置](#ssh-配置)）。一台机器到同一个 destination 只有一条 link；再次添加会替换它的 ssh 选项。`gst add` 先检查是否有可用的无口令私钥、known_hosts 是否记录了服务器，不通过时不保存。之后它说明结果：`Added devbox to the network: 10.87.61.7, devbox.gst.`、`Joined the network through devbox: 10.87.61.7, devbox.gst.`（本机原来独自一台、devbox 已在一个网络里时）、`devbox is already in the network; this machine now also links to it.` 或 `Changed this machine's link to devbox.`
+`destination` 是 `host`、`user@host` 或 `ssh://user@host:port`。ssh 选项写在 `--` 之后，例如 `-p 2222` 或 `-i ~/.ssh/gst_ed25519`；SSH 连接的其他设置都来自你的 ssh 配置（见 [ssh 配置](#ssh-配置)）。一台机器到同一个 destination 只有一条 link；再次添加会替换它的 ssh 选项。`gst add` 先检查是否有可用的无口令私钥或持有私钥的 ssh-agent、known_hosts 是否记录了服务器，不通过时不保存。之后它说明结果：`Added devbox to the network: 10.87.61.7, devbox.gst.`、`Joined the network through devbox: 10.87.61.7, devbox.gst.`（本机原来独自一台、devbox 已在一个网络里时）、`devbox is already in the network; this machine now also links to it.` 或 `Changed this machine's link to devbox.`
 
 `gst remove` 会说明哪些机器只经由被移除的那台连到网络，它们在 link 到别的机器之前一直离线。在被移除的机器上，`gst status` 说明是谁、在什么时候移除了它。
 
@@ -241,6 +243,8 @@ unexpose 或停止 gst 会关闭其连接。gst IP 变化时会关闭旧连接�
 | --- | --- | --- |
 | `HostName`、`Port`、`User` | 地址和登录用户 | ssh 的默认值 |
 | `IdentityFile` | 私钥，依次尝试，跳过不存在或有口令的 | ssh 的默认私钥列表 |
+| `IdentityAgent` | ssh-agent，在上述私钥之后尝试其中的私钥 | `SSH_AUTH_SOCK` |
+| `IdentitiesOnly` | 只用 agent 中由 `IdentityFile` 指定的私钥（按私钥本身或其 `.pub` 文件） | `no` |
 | `UserKnownHostsFile`、`GlobalKnownHostsFile` | 主机密钥校验 | ssh 的默认文件 |
 | `ConnectTimeout` | 连接和登录超时 | 15 秒 |
 
@@ -248,7 +252,7 @@ gst 自己检查运行中的 link：两端每 15 秒发一次消息，45 秒什�
 
 限制：
 
-- 只使用没有口令的私钥，不使用 ssh-agent。
+- 跳过有口令的私钥；这样的私钥请放进 ssh-agent。gst 在后台向 agent 请求签名，后台的 `SSH_AUTH_SOCK` 可能和你的 shell 不同（systemd 用户服务看不到登录 shell 启动的 agent），所以除非系统为所有程序设置了它（macOS 就是这样），请用 `IdentityAgent` 指定。每次使用都要求确认（例如 Touch ID）的 agent，在每次 link 连接时都会要求确认，签名必须在 `ConnectTimeout` 内完成。要在无人操作时（包括锁屏时）自动重连，agent 和密钥策略必须允许在这种状态下签名。
 - 严格校验 known_hosts，不接受未知主机。
 - link 不支持 `ProxyJump`、`ProxyCommand`、`HostKeyAlias`。要到达另一台机器背后的机器，请在两者上都运行 gst，经由前面的那台建立 link。
 
@@ -362,7 +366,8 @@ gst add devbox               # 在原来有 link 的机器上
 
 | 现象 | 处理 |
 | --- | --- |
-| `no usable key`、私钥 `passphrase-protected` | 按[使用前准备](#使用前准备)创建无口令私钥，并在 `~/.ssh/config` 中用 `IdentityFile` 指定 |
+| `no usable key`、私钥 `passphrase-protected` | 按[使用前准备](#使用前准备)创建无口令私钥，并在 `~/.ssh/config` 中用 `IdentityFile` 指定，或把私钥加入 ssh-agent |
+| `the agent at ... does not answer` 或 `holds no keys` | 启动 agent 或往里加私钥；检查 `IdentityAgent` 指定的 socket |
 | `no host key for ...` | 用 `ssh <host>` 连接一次，记录主机密钥 |
 | 主机密钥不匹配 | 确认该机器的密钥确实更换后，执行 `ssh-keygen -R <host>`，再用 `ssh` 连接一次 |
 | link 为 `down`，错误来自对方 gst，例如 command not found | 那里还没有用你安装的 gst 执行过 `gst up`。在那里执行，例如 `ssh -t <destination> ~/.nix-profile/bin/gst up`；之后 link 自动连上 |

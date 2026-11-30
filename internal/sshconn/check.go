@@ -15,8 +15,8 @@ type CheckError struct {
 
 func (e *CheckError) Error() string { return e.Problem }
 
-// Check checks, without connecting, that an identity is usable and that
-// known_hosts records the server. Unlike Dial, it reports paths and
+// Check checks, without connecting to the server, that an identity file
+// or the agent offers a key and that known_hosts records the server. Unlike Dial, it reports paths and
 // addresses, because it is meant for the user to read.
 func Check(opts Options) error {
 	if err := checkIdentities(opts); err != nil {
@@ -35,11 +35,21 @@ func checkIdentities(opts Options) error {
 			skipped = append(skipped, id.path+" ("+id.problem+")")
 		}
 	}
+	signers, conn, agentProblem := agentSigners(opts)
+	if conn != nil {
+		conn.Close()
+	}
+	if len(signers) > 0 {
+		return nil
+	}
 	problem := "none of the identity files exist: " + strings.Join(opts.IdentityFiles, ", ")
 	if len(skipped) > 0 {
 		problem = "no usable identity among " + strings.Join(skipped, ", ")
 	}
-	return &CheckError{problem, "gst needs a private key without a passphrase. Create one with " +
+	if agentProblem != "" {
+		problem += ", and the agent at " + opts.IdentityAgent + " " + agentProblem
+	}
+	return &CheckError{problem, "gst needs a private key without a passphrase, or an ssh-agent that holds one. Create one with " +
 		"`ssh-keygen -t ed25519 -N '' -f ~/.ssh/gst_ed25519`, authorize it on the server with " +
 		"`ssh-copy-id -i ~/.ssh/gst_ed25519 " + loginTarget(opts) + "`, and name it with IdentityFile in ~/.ssh/config"}
 }
