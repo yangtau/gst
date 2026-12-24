@@ -348,7 +348,7 @@ func newTestPath(t *testing.T, addrs ...netip.AddrPort) *Path {
 	}
 	t.Cleanup(func() { p.Close() })
 	for _, a := range addrs {
-		p.add(a)
+		p.add(a).offered = true
 	}
 	return p
 }
@@ -1016,4 +1016,417 @@ func TestSeenAddresses(t *testing.T) {
 	if got := len(tr.offerAddresses()); got != 1+maxSeen {
 		t.Fatalf("%d addresses", got)
 	}
+}
+
+func probedRemotes(probes []probe) []netip.AddrPort {
+	var out []netip.AddrPort
+	for _, pr := range probes {
+		if !slices.Contains(out, pr.remote) {
+			out = append(out, pr.remote)
+		}
+	}
+	return out
+}
+
+func connectNoRun(t *testing.T, p *Path, addrs ...netip.AddrPort) {
+	t.Helper()
+	p.mu.Lock()
+	p.running = true
+	p.mu.Unlock()
+	list := make([]string, len(addrs))
+	for i, a := range addrs {
+		list[i] = a.String()
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_ = p.Connect(ctx, wire.DirectOffer{Addresses: list})
+}
+
+func TestDeadTargetsRestAndBackOff(t *testing.T) {
+	t.Run("try backoff", func(t *testing.T) {
+		dead := netip.MustParseAddrPort("192.0.2.1:1")
+		p := newTestPath(t, dead)
+		p.t.locals.Store(&[]netip.Addr{})
+		now := time.Now()
+		probed := 0
+		for i := range 50 {
+			if slices.Contains(probedRemotes(p.due(now.Add(time.Duration(i)*probeInterval))), dead) {
+				probed++
+			}
+		}
+		if probed > 15 {
+			t.Fatalf("dead target probed %d times in 10s; expected backoff", probed)
+		}
+		if probed < 6 {
+			t.Fatalf("dead target probed only %d times in 10s; expected retries during try", probed)
+		}
+	})
+
+	t.Run("rest in sweeps and revive when best goes stale", func(t *testing.T) {
+		good := netip.MustParseAddrPort("192.0.2.1:1")
+		dead := netip.MustParseAddrPort("192.0.2.2:2")
+		liveBackup := netip.MustParseAddrPort("192.0.2.3:3")
+		p := newTestPath(t)
+		p.t.locals.Store(&[]netip.Addr{})
+		connectNoRun(t, p, good, dead, liveBackup)
+		now := time.Now()
+		p.record(good, netip.Addr{}, 20*time.Millisecond, true, now)
+		for i := range 5 {
+			ts := now.Add(time.Duration(i) * probeInterval)
+			p.record(good, netip.Addr{}, 20*time.Millisecond, true, ts)
+			p.record(liveBackup, netip.Addr{}, 50*time.Millisecond, true, ts)
+			p.due(ts)
+		}
+
+		oneMin := now.Add(time.Minute)
+		p.record(good, netip.Addr{}, 20*time.Millisecond, true, oneMin)
+		if got := probedRemotes(p.due(oneMin)); slices.Contains(got, liveBackup) || slices.Contains(got, dead) {
+			t.Fatalf("swept too early at 1m: %v", got)
+		}
+
+		next := now.Add(5 * time.Minute)
+		p.record(good, netip.Addr{}, 20*time.Millisecond, true, next)
+		got := probedRemotes(p.due(next))
+		if !slices.Contains(got, liveBackup) {
+			t.Fatalf("live backup was not probed at 5m sweep: %v", got)
+		}
+		if slices.Contains(got, dead) {
+			t.Fatalf("dead target was probed at 5m sweep: %v", got)
+		}
+
+		stale := next.Add(staleLimit + time.Second)
+		if got := probedRemotes(p.due(stale)); !slices.Contains(got, dead) {
+			t.Fatalf("dead target did not revive when best went stale: %v", got)
+		}
+	})
+
+	t.Run("no sweep started when all backups are dead", func(t *testing.T) {
+		good := netip.MustParseAddrPort("192.0.2.1:1")
+		dead := netip.MustParseAddrPort("192.0.2.2:2")
+		p := newTestPath(t, good, dead)
+		p.t.locals.Store(&[]netip.Addr{})
+		now := time.Now()
+		p.record(good, netip.Addr{}, 20*time.Millisecond, true, now)
+		for i := range 5 {
+			ts := now.Add(time.Duration(i) * probeInterval)
+			p.record(good, netip.Addr{}, 20*time.Millisecond, true, ts)
+			p.due(ts)
+		}
+		next := now.Add(5 * time.Minute)
+		p.record(good, netip.Addr{}, 20*time.Millisecond, true, next)
+		p.heard.Store(next.UnixNano())
+		if got := probedRemotes(p.due(next)); !slices.Equal(got, []netip.AddrPort{good}) {
+			t.Fatalf("probed %v with only dead backups", got)
+		}
+		if got := p.wakeAt(next); !got.Equal(next.Add(beatInterval)) {
+			t.Fatalf("woke in %s instead of beatInterval when no live backups", got.Sub(next))
+		}
+	})
+
+	t.Run("revive on Remeasure and Refresh", func(t *testing.T) {
+		for _, mode := range []string{"Remeasure", "Refresh"} {
+			t.Run(mode, func(t *testing.T) {
+				good := netip.MustParseAddrPort("192.0.2.1:1")
+				dead := netip.MustParseAddrPort("192.0.2.2:2")
+				p := newTestPath(t)
+				p.t.locals.Store(&[]netip.Addr{})
+				connectNoRun(t, p, good, dead)
+				now := time.Now()
+				p.record(good, netip.Addr{}, 20*time.Millisecond, true, now)
+				for i := range 5 {
+					ts := now.Add(time.Duration(i) * probeInterval)
+					p.record(good, netip.Addr{}, 20*time.Millisecond, true, ts)
+					p.due(ts)
+				}
+				if got := probedRemotes(p.due(now.Add(sweepTime - time.Millisecond))); slices.Contains(got, dead) {
+					t.Fatalf("dead target still probed after 5 misses: %v", got)
+				}
+				if mode == "Remeasure" {
+					p.Remeasure()
+				} else {
+					if err := p.Refresh(wire.DirectOffer{Token: p.Offer().Token, Addresses: []string{good.String(), dead.String()}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if got := probedRemotes(p.due(time.Now())); !slices.Contains(got, dead) {
+					t.Fatalf("dead target did not revive after %s: %v", mode, got)
+				}
+			})
+		}
+	})
+}
+
+func TestFastPrivateSkipsPublicAndSweeps(t *testing.T) {
+	t.Run("fast private skips public and stops periodic sweeps", func(t *testing.T) {
+		priv := netip.MustParseAddrPort("10.0.0.1:1")
+		priv2 := netip.MustParseAddrPort("10.0.0.2:2")
+		pubV4 := netip.MustParseAddrPort("192.0.2.1:1")
+		pubV6 := netip.MustParseAddrPort("[2001:db8::1]:1")
+		p := newTestPath(t, priv, priv2, pubV4, pubV6)
+		p.t.locals.Store(&[]netip.Addr{})
+		now := time.Now()
+		p.record(priv, netip.Addr{}, 2*time.Millisecond, true, now)
+
+		got := probedRemotes(p.due(now))
+		if !slices.Contains(got, priv) || !slices.Contains(got, priv2) {
+			t.Fatalf("initial sweep should probe private targets: %v", got)
+		}
+		if slices.Contains(got, pubV4) || slices.Contains(got, pubV6) {
+			t.Fatalf("fast private path should skip public targets: %v", got)
+		}
+
+		later := now.Add(sweepTime)
+		p.record(priv, netip.Addr{}, 2*time.Millisecond, true, later)
+		p.heard.Store(later.UnixNano())
+		p.due(later)
+		if wake := p.wakeAt(later); !wake.Equal(later.Add(beatInterval)) {
+			t.Fatalf("wakeAt after initial sweep = %s, want %s", wake.Sub(later), beatInterval)
+		}
+
+		far := later.Add(10 * time.Minute)
+		p.record(priv, netip.Addr{}, 2*time.Millisecond, true, far)
+		p.heard.Store(far.UnixNano())
+		if got := probedRemotes(p.due(far)); !slices.Equal(got, []netip.AddrPort{priv}) {
+			t.Fatalf("fast private path swept at 10m: %v", got)
+		}
+		if wake := p.wakeAt(far); !wake.Equal(far.Add(beatInterval)) {
+			t.Fatalf("wakeAt at 10m = %s, want %s", wake.Sub(far), beatInterval)
+		}
+	})
+
+	t.Run("slow private lets much faster public win during initial sweep", func(t *testing.T) {
+		priv := netip.MustParseAddrPort("10.0.0.1:1")
+		pubV4 := netip.MustParseAddrPort("192.0.2.1:1")
+		p := newTestPath(t)
+		p.t.locals.Store(&[]netip.Addr{})
+		connectNoRun(t, p, priv, pubV4)
+
+		now := time.Now()
+		p.record(priv, netip.Addr{}, 50*time.Millisecond, true, now)
+		if got := probedRemotes(p.due(now.Add(200 * time.Millisecond))); slices.Contains(got, pubV4) {
+			t.Fatalf("public IPv4 probed before stagger delay: %v", got)
+		}
+
+		for i := range minSamples {
+			ts := now.Add(700*time.Millisecond + time.Duration(i)*probeInterval)
+			p.record(priv, netip.Addr{}, 50*time.Millisecond, true, ts)
+			if got := probedRemotes(p.due(ts)); !slices.Contains(got, pubV4) {
+				t.Fatalf("sample %d at +%s: pubV4 not probed during extended sweep: %v", i, ts.Sub(now), got)
+			}
+			p.record(pubV4, netip.Addr{}, 5*time.Millisecond, true, ts)
+		}
+		if p.Remote() != pubV4.String() {
+			t.Fatalf("slow private did not yield to much faster public: using %s", p.Remote())
+		}
+	})
+}
+
+func TestPublicIPv4StaggeredOnConnect(t *testing.T) {
+	pubV4 := netip.MustParseAddrPort("192.0.2.1:1")
+	pubV4b := netip.MustParseAddrPort("192.0.2.2:2")
+	priv := netip.MustParseAddrPort("10.0.0.1:1")
+	pubV6 := netip.MustParseAddrPort("[2001:db8::1]:1")
+
+	for _, tc := range []struct {
+		name  string
+		first netip.AddrPort
+	}{
+		{"private and public IPv4", priv},
+		{"IPv6 and public IPv4", pubV6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTestPath(t)
+			p.t.locals.Store(&[]netip.Addr{})
+			before := time.Now()
+			connectNoRun(t, p, tc.first, pubV4)
+			after := time.Now()
+			if got := probedRemotes(p.due(before)); !slices.Contains(got, tc.first) || slices.Contains(got, pubV4) {
+				t.Fatalf("at start: probed %v", got)
+			}
+			if got := probedRemotes(p.due(before.Add(publicDelay - time.Millisecond))); slices.Contains(got, pubV4) {
+				t.Fatalf("before delay elapsed: probed %v", got)
+			}
+			if got := probedRemotes(p.due(after.Add(publicDelay + time.Millisecond))); !slices.Contains(got, pubV4) {
+				t.Fatalf("after delay elapsed: pubV4 not probed: %v", got)
+			}
+		})
+	}
+
+	t.Run("public IPv4 only is not delayed", func(t *testing.T) {
+		p := newTestPath(t)
+		p.t.locals.Store(&[]netip.Addr{})
+		connectNoRun(t, p, pubV4, pubV4b)
+		got := probedRemotes(p.due(time.Now()))
+		if !slices.Contains(got, pubV4) || !slices.Contains(got, pubV4b) {
+			t.Fatalf("public-only offer was delayed: %v", got)
+		}
+	})
+
+	t.Run("Remeasure keeps public IPv4 staggered on a LAN path", func(t *testing.T) {
+		p := newTestPath(t)
+		p.t.locals.Store(&[]netip.Addr{})
+		connectNoRun(t, p, priv, pubV6, pubV4)
+		now := time.Now()
+		p.record(priv, netip.Addr{}, time.Millisecond, true, now)
+		p.heard.Store(now.UnixNano())
+
+		before := time.Now()
+		p.Remeasure()
+		after := time.Now()
+		if got := probedRemotes(p.due(before)); slices.Contains(got, pubV4) {
+			t.Fatalf("Remeasure probed public IPv4 immediately: %v", got)
+		}
+		p.record(priv, netip.Addr{}, time.Millisecond, true, after)
+		p.heard.Store(after.UnixNano())
+		if got := probedRemotes(p.due(after.Add(publicDelay + time.Millisecond))); slices.Contains(got, pubV4) {
+			t.Fatalf("fast private path probed public IPv4 after Remeasure: %v", got)
+		}
+	})
+
+	t.Run("Remeasure on a quiet path probes public IPv4 at once for rescue", func(t *testing.T) {
+		p := newTestPath(t)
+		p.t.locals.Store(&[]netip.Addr{})
+		connectNoRun(t, p, pubV6, pubV4)
+		now := time.Now()
+		p.record(pubV6, netip.Addr{}, 20*time.Millisecond, true, now)
+		p.heard.Store(now.Add(-(staleLimit + 500*time.Millisecond)).UnixNano())
+
+		p.Remeasure()
+		if got := probedRemotes(p.due(time.Now())); !slices.Contains(got, pubV4) {
+			t.Fatalf("quiet path delayed public IPv4 rescue after Remeasure: %v", got)
+		}
+	})
+}
+
+func TestRefreshPrunesOfferedAndLearnedTargets(t *testing.T) {
+	t.Run("refresh drops omitted offered targets and keeps best until moved", func(t *testing.T) {
+		oldBest := netip.MustParseAddrPort("192.0.2.1:1")
+		oldOther := netip.MustParseAddrPort("192.0.2.2:2")
+		learned := netip.MustParseAddrPort("192.0.2.3:3")
+		fresh := netip.MustParseAddrPort("192.0.2.4:4")
+
+		p := newTestPath(t)
+		p.t.locals.Store(&[]netip.Addr{})
+		connectNoRun(t, p, oldBest, oldOther)
+		p.t.allow(oldBest, p)
+		p.t.allow(oldOther, p)
+		now := time.Now()
+		p.record(oldBest, netip.Addr{}, 10*time.Millisecond, true, now)
+		p.probed(learned, netip.Addr{}, false)
+
+		if err := p.Refresh(wire.DirectOffer{Token: p.Offer().Token, Addresses: []string{fresh.String()}}); err != nil {
+			t.Fatal(err)
+		}
+		if p.knows(oldOther) {
+			t.Fatal("Refresh kept omitted offered target")
+		}
+		if (*p.t.sources.Load())[oldOther] == p {
+			t.Fatal("Refresh did not disallow omitted offered target")
+		}
+		if !p.knows(oldBest) || !p.knows(fresh) || !p.knows(learned) {
+			t.Fatalf("expected oldBest, fresh, and learned to remain; knows=(%v,%v,%v)", p.knows(oldBest), p.knows(fresh), p.knows(learned))
+		}
+
+		p.record(fresh, netip.Addr{}, 10*time.Millisecond, true, now)
+		if p.Remote() != fresh.String() {
+			t.Fatalf("expected move to fresh, got %s", p.Remote())
+		}
+		later := now.Add(3 * time.Minute)
+		p.record(fresh, netip.Addr{}, 10*time.Millisecond, true, later)
+		p.due(later)
+
+		if p.knows(learned) {
+			t.Fatal("stale learned target was not pruned")
+		}
+		if p.knows(oldBest) {
+			t.Fatal("former best omitted from Refresh was not pruned after moving away")
+		}
+		if !p.knows(fresh) {
+			t.Fatal("offered target fresh was pruned")
+		}
+		srcs := *p.t.sources.Load()
+		if srcs[learned] == p || srcs[oldBest] == p {
+			t.Fatal("pruned targets remained allowed")
+		}
+	})
+
+	t.Run("learned best survives and recent learned target is kept", func(t *testing.T) {
+		offered := netip.MustParseAddrPort("192.0.2.1:1")
+		learnedBest := netip.MustParseAddrPort("192.0.2.2:2")
+		recent := netip.MustParseAddrPort("192.0.2.3:3")
+
+		p := newTestPath(t)
+		p.t.locals.Store(&[]netip.Addr{})
+		connectNoRun(t, p, offered)
+		p.probed(learnedBest, netip.Addr{}, false)
+		p.probed(recent, netip.Addr{}, false)
+		now := time.Now()
+		p.record(learnedBest, netip.Addr{}, 10*time.Millisecond, true, now)
+
+		mid := now.Add(time.Minute)
+		p.record(learnedBest, netip.Addr{}, 10*time.Millisecond, true, mid)
+		p.due(mid)
+		if !p.knows(recent) || !p.knows(learnedBest) {
+			t.Fatalf("pruned too early: recent=%v learnedBest=%v", p.knows(recent), p.knows(learnedBest))
+		}
+
+		later := now.Add(3 * time.Minute)
+		p.record(learnedBest, netip.Addr{}, 10*time.Millisecond, true, later)
+		p.due(later)
+		if p.knows(recent) {
+			t.Fatal("stale unoffered learned target was not pruned")
+		}
+		if !p.knows(learnedBest) {
+			t.Fatal("learned target in use as best was pruned")
+		}
+		if !p.knows(offered) {
+			t.Fatal("offered target was pruned")
+		}
+	})
+
+	t.Run("concurrent Refresh and probed keep targets and sources aligned", func(t *testing.T) {
+		addrA := netip.MustParseAddrPort("192.0.2.1:1")
+		addrB := netip.MustParseAddrPort("192.0.2.2:2")
+		p := newTestPath(t)
+		p.t.locals.Store(&[]netip.Addr{})
+		connectNoRun(t, p, addrA)
+		token := p.Offer().Token
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := range 200 {
+				addrs := []string{addrA.String()}
+				if i%2 == 1 {
+					addrs = []string{addrB.String()}
+				}
+				_ = p.Refresh(wire.DirectOffer{Token: token, Addresses: addrs})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				p.probed(addrA, netip.Addr{}, false)
+				p.probed(addrB, netip.Addr{}, false)
+			}
+		}()
+		wg.Wait()
+
+		p.mu.Lock()
+		srcs := *p.t.sources.Load()
+		for a, owner := range srcs {
+			if owner == p && p.targets[a] == nil {
+				p.mu.Unlock()
+				t.Fatalf("allowed source %s has no target", a)
+			}
+		}
+		for a, target := range p.targets {
+			if target.probed && srcs[a] != p {
+				p.mu.Unlock()
+				t.Fatalf("probed target %s is not allowed", a)
+			}
+		}
+		p.mu.Unlock()
+	})
 }

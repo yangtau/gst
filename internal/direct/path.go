@@ -18,20 +18,28 @@ import (
 
 const (
 	probeInterval = 200 * time.Millisecond
-	beatInterval  = time.Second       // how often the address in use is probed; also keeps it open through NATs
-	staleLimit    = 2 * time.Second   // an address in use this quiet gives way to any other that answers
-	silenceLimit  = 3 * time.Second   // a path this quiet has ended
-	sweepInterval = 30 * time.Second  // how often all the addresses are measured
+	publicDelay   = minSamples * probeInterval
+	maxProbeWait  = 3200 * time.Millisecond
+	maxMisses     = 5
+	beatInterval  = time.Second     // how often the address in use is probed; also keeps it open through NATs
+	staleLimit    = 2 * time.Second // an address in use this quiet gives way to any other that answers
+	silenceLimit  = 3 * time.Second // a path this quiet has ended
+	sweepInterval = 5 * time.Minute
 	sweepTime     = time.Second       // for how long, at probeInterval
 	measureLife   = 2 * sweepInterval // an address this quiet starts its measures again
-	maxAddresses  = 32                // accepted in an offer
-	maxTargets    = 2 * maxAddresses  // also counts addresses learned from packets
+	learnedLife   = 2 * time.Minute
+	maxAddresses  = 32               // accepted in an offer
+	maxTargets    = 2 * maxAddresses // also counts addresses learned from packets
 
 	// A faster address must have this many measures, and beat the one in
 	// use by its margin, or paths would hop between equals.
 	minSamples = 3
 	minGain    = 2 * time.Millisecond
 )
+
+func isPublicV4(addr netip.Addr) bool {
+	return addr.Is4() && !addr.IsPrivate()
+}
 
 // margin is by how much an address must beat one in use that takes rtt:
 // minGain, or a tenth when that is more.
@@ -97,21 +105,26 @@ type Path struct {
 	wake      chan struct{} // makes run look again at once at what is due
 	once      sync.Once
 
-	mu         sync.Mutex // never held while calling trace
-	targets    map[netip.AddrPort]*target
-	running    bool
-	sweepUntil time.Time
-	nextSweep  time.Time
-	nextBeat   time.Time
-	sendErrors map[string]bool // the kinds of error of probes that did not leave, each told once
+	mu          sync.Mutex // never held while calling trace
+	targets     map[netip.AddrPort]*target
+	running     bool
+	publicAfter time.Time
+	sweepUntil  time.Time
+	nextSweep   time.Time
+	nextBeat    time.Time
+	sendErrors  map[string]bool // the kinds of error of probes that did not leave, each told once
 }
 
 // target is an address of the other side.
 type target struct {
 	rtt       time.Duration // smoothed
 	samples   int
-	heard     time.Time  // of the latest sign that the pair works: an answer, or a probe that says so
-	probed    bool       // a probe came from it
+	heard     time.Time // of the latest sign that the pair works: an answer, or a probe that says so
+	seen      time.Time
+	probed    bool // a probe came from it
+	offered   bool
+	misses    int
+	nextProbe time.Time
 	local     netip.Addr // the address of this machine that makes the pair with it: where those signs arrive; not valid until one does
 	confirmed bool       // both sides know that the pair works, so it may carry packets
 }
@@ -197,8 +210,9 @@ func (p *Path) Connect(ctx context.Context, theirs wire.DirectOffer) error {
 	}
 	p.mu.Lock()
 	for _, addr := range targets {
-		p.add(addr)
+		p.add(addr).offered = true
 	}
+	p.staggerPublic(time.Now())
 	start := !p.running
 	p.running = true
 	p.mu.Unlock()
@@ -265,7 +279,7 @@ func (p *Path) evict() {
 		}
 	}
 	delete(p.targets, oldest)
-	go p.t.disallow(func(a netip.AddrPort, q *Path) bool { return q == p && a == oldest })
+	p.t.disallow(func(a netip.AddrPort, q *Path) bool { return q == p && a == oldest })
 }
 
 // knows reports whether addr is an address of the other side.
@@ -275,8 +289,36 @@ func (p *Path) knows(addr netip.AddrPort) bool {
 	return p.targets[addr] != nil
 }
 
-// Refresh adds theirs, the addresses of the other side after it changed
-// network, and finds the pairs from scratch.
+func (p *Path) staggerPublic(now time.Time) {
+	for addr, t := range p.targets {
+		if !isPublicV4(addr.Addr()) && t.misses < maxMisses {
+			p.publicAfter = now.Add(publicDelay)
+			return
+		}
+	}
+	p.publicAfter = time.Time{}
+}
+
+func (p *Path) unbeatablePrivate(best *pair) bool {
+	if best == nil || !best.remote.Addr().IsPrivate() {
+		return false
+	}
+	t := p.targets[best.remote]
+	return t != nil && t.samples > 0 && t.rtt <= 3*minGain
+}
+
+func (p *Path) hasLiveBackup(best netip.AddrPort) bool {
+	for addr, t := range p.targets {
+		if addr != best && t.misses < maxMisses {
+			return true
+		}
+	}
+	return false
+}
+
+// Refresh replaces the offered addresses of the other side after it changed
+// network, keeping the address in use until another takes over, and finds
+// the pairs from scratch.
 func (p *Path) Refresh(theirs wire.DirectOffer) error {
 	if theirs.Token != hex.EncodeToString(p.token[:]) {
 		return errors.New("the update is for another path")
@@ -285,12 +327,43 @@ func (p *Path) Refresh(theirs wire.DirectOffer) error {
 	if err != nil {
 		return err
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	wanted := make(map[netip.AddrPort]bool, len(targets))
 	for _, addr := range targets {
-		p.add(addr)
+		wanted[addr] = true
 	}
-	p.remeasure()
+	now := time.Now()
+	var removed map[netip.AddrPort]bool
+	p.mu.Lock()
+	cur := bestRemote(p.best.Load())
+	for addr, t := range p.targets {
+		if wanted[addr] {
+			t.offered = true
+			continue
+		}
+		if !t.offered {
+			continue
+		}
+		if addr == cur {
+			t.offered = false
+			if t.seen.IsZero() {
+				t.seen = now
+			}
+			continue
+		}
+		delete(p.targets, addr)
+		if removed == nil {
+			removed = map[netip.AddrPort]bool{}
+		}
+		removed[addr] = true
+	}
+	for _, addr := range targets {
+		p.add(addr).offered = true
+	}
+	if len(removed) > 0 {
+		p.t.disallow(func(a netip.AddrPort, q *Path) bool { return q == p && removed[a] })
+	}
+	p.remeasure(now)
+	p.mu.Unlock()
 	return nil
 }
 
@@ -301,17 +374,26 @@ func (p *Path) Refresh(theirs wire.DirectOffer) error {
 func (p *Path) Remeasure() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.remeasure()
+	p.remeasure(time.Now())
 }
 
-func (p *Path) remeasure() {
+func (p *Path) remeasure(now time.Time) {
 	for _, t := range p.targets {
 		t.samples = 0
 		t.local = netip.Addr{}
 		t.confirmed = false
 		t.heard = time.Time{}
+		t.misses = 0
+		t.nextProbe = time.Time{}
 	}
-	p.sweepUntil = time.Now().Add(sweepTime)
+	p.staggerPublic(now)
+	p.sweepUntil = now.Add(sweepTime)
+	if p.publicAfter.After(now) {
+		p.sweepUntil = p.publicAfter.Add(sweepTime)
+	}
+	if p.best.Load() != nil && p.nextSweep.IsZero() {
+		p.nextSweep = now.Add(p.t.sweepEvery)
+	}
 	p.poke()
 }
 
@@ -328,18 +410,23 @@ func (p *Path) poke() {
 // learns the address of another behind NAT. A probe that says that the pair
 // works, as an answer of this side came back there, confirms the pair.
 func (p *Path) probed(source netip.AddrPort, local netip.Addr, works bool) {
+	now := time.Now()
 	p.mu.Lock()
 	t := p.targets[source]
 	fresh, learned := t == nil || !t.probed, t == nil
-	p.add(source).probed = true
+	t = p.add(source)
+	t.probed = true
+	t.seen = now
+	t.misses = 0
+	t.nextProbe = time.Time{}
 	var events []string
 	if works {
-		events = p.record(source, local, noMeasure, true, time.Now())
+		events = p.record(source, local, noMeasure, true, now)
 	}
-	p.mu.Unlock()
 	p.t.allow(source, p)
+	p.mu.Unlock()
 	if works {
-		p.heard.Store(time.Now().UnixNano())
+		p.heard.Store(now.UnixNano())
 	}
 	switch {
 	case fresh && learned:
@@ -362,20 +449,21 @@ func (p *Path) probed(source netip.AddrPort, local netip.Addr, works bool) {
 // The source becomes an address of the path like any other, so that the
 // bound on those holds for sources too.
 func (p *Path) answered(addr, source netip.AddrPort, local netip.Addr, rtt time.Duration, confirmed bool) {
+	now := time.Now()
 	p.mu.Lock()
-	known := p.targets[addr] != nil
-	if known {
-		p.add(source)
-	}
-	p.mu.Unlock()
-	if !known {
+	t := p.targets[addr]
+	if t == nil {
+		p.mu.Unlock()
 		return
 	}
+	p.add(source).seen = now
+	t.seen = now
+	t.misses = 0
+	t.nextProbe = time.Time{}
 	p.t.allow(source, p)
-	p.heard.Store(time.Now().UnixNano())
-	p.mu.Lock()
-	events := p.record(addr, local, rtt, confirmed, time.Now())
-	t := p.targets[addr]
+	p.heard.Store(now.UnixNano())
+	events := p.record(addr, local, rtt, confirmed, now)
+	t = p.targets[addr]
 	tell := t != nil && !t.confirmed && (t.local == local || !local.IsValid())
 	p.mu.Unlock()
 	for _, e := range events {
@@ -404,6 +492,11 @@ func (p *Path) record(addr netip.AddrPort, local netip.Addr, rtt time.Duration, 
 	t := p.targets[addr]
 	if t == nil {
 		return nil
+	}
+	t.misses = 0
+	t.nextProbe = time.Time{}
+	if t.seen.Before(now) {
+		t.seen = now
 	}
 	stale := now.Sub(t.heard) > staleLimit
 	if local.IsValid() && t.local.IsValid() && local != t.local && !stale {
@@ -442,7 +535,12 @@ func (p *Path) record(addr netip.AddrPort, local netip.Addr, rtt time.Duration, 
 	switch {
 	case best == nil:
 		p.best.Store(next)
-		p.sweepUntil, p.nextSweep = now.Add(sweepTime), now.Add(p.t.sweepEvery)
+		p.sweepUntil = now.Add(sweepTime)
+		if p.publicAfter.After(now) && !p.unbeatablePrivate(next) {
+			if end := p.publicAfter.Add(sweepTime); end.After(p.sweepUntil) {
+				p.sweepUntil = end
+			}
+		}
 		close(p.confirmed)
 		events = append(events, fmt.Sprintf("up: using %s", next))
 	case best.remote == addr:
@@ -459,6 +557,13 @@ func (p *Path) record(addr netip.AddrPort, local netip.Addr, rtt time.Duration, 
 		case t.samples >= minSamples && cost(addr.Addr(), t.rtt)+margin(current.rtt) <= cost(best.remote.Addr(), current.rtt):
 			p.best.Store(next)
 			events = append(events, fmt.Sprintf("moved to %s: %s%s, was %s", next, ms(t.rtt), privately(addr), ms(current.rtt)))
+		}
+	}
+	if cur := p.best.Load(); cur != nil {
+		if p.unbeatablePrivate(cur) {
+			p.nextSweep = time.Time{}
+		} else if p.nextSweep.IsZero() {
+			p.nextSweep = now.Add(p.t.sweepEvery)
 		}
 	}
 	return events
@@ -516,7 +621,10 @@ func (p *Path) wakeAt(now time.Time) time.Time {
 	if best == nil || now.Before(p.sweepUntil) {
 		return now.Add(probeInterval)
 	}
-	next := earliest(p.nextBeat, p.nextSweep, time.Unix(0, p.heard.Load()).Add(silenceLimit+time.Millisecond))
+	next := earliest(p.nextBeat, time.Unix(0, p.heard.Load()).Add(silenceLimit+time.Millisecond))
+	if !p.nextSweep.IsZero() {
+		next = earliest(next, p.nextSweep)
+	}
 	if t := p.targets[best.remote]; t != nil {
 		next = earliest(next, t.heard.Add(staleLimit+time.Millisecond))
 	}
@@ -597,7 +705,7 @@ func (p *Path) unpin(to pair, err error) bool {
 	t := p.targets[to.remote]
 	pinned := t != nil && t.local == to.local
 	if pinned {
-		*t = target{rtt: t.rtt, samples: t.samples, probed: t.probed} // the pair is gone
+		*t = target{rtt: t.rtt, samples: t.samples, seen: t.seen, probed: t.probed, offered: t.offered} // the pair is gone
 	}
 	p.mu.Unlock()
 	if pinned {
@@ -628,6 +736,22 @@ type probe struct {
 func (p *Path) due(now time.Time) []probe {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	best := p.best.Load()
+	cur := bestRemote(best)
+	var expired map[netip.AddrPort]bool
+	for addr, t := range p.targets {
+		if !t.offered && addr != cur && !t.seen.IsZero() && now.Sub(t.seen) > learnedLife {
+			delete(p.targets, addr)
+			if expired == nil {
+				expired = map[netip.AddrPort]bool{}
+			}
+			expired[addr] = true
+		}
+	}
+	if len(expired) > 0 {
+		p.t.disallow(func(a netip.AddrPort, q *Path) bool { return q == p && expired[a] })
+	}
+
 	var list []probe
 	var locals []netip.Addr // to try besides the system's pick
 	add := func(addr netip.AddrPort) {
@@ -642,16 +766,39 @@ func (p *Path) due(now time.Time) []probe {
 			}
 		}
 	}
-	best := p.best.Load()
-	if t := p.targets[bestRemote(best)]; t == nil || now.Sub(t.heard) > staleLimit {
+	bt := p.targets[cur]
+	bestLive := best != nil && bt != nil && now.Sub(bt.heard) <= staleLimit
+	if !bestLive {
 		locals = *p.t.locals.Load()
 	}
-	if best != nil {
-		if !now.Before(p.nextSweep) {
-			p.sweepUntil, p.nextSweep = now.Add(sweepTime), now.Add(p.t.sweepEvery)
+	if best != nil && !bestLive {
+		for _, t := range p.targets {
+			t.misses = 0
+			t.nextProbe = time.Time{}
 		}
-		if t := p.targets[best.remote]; t == nil || now.Sub(t.heard) > staleLimit {
-			p.sweepUntil = now.Add(probeInterval)
+		if bt == nil || !bt.heard.IsZero() || now.Sub(time.Unix(0, p.heard.Load())) > staleLimit {
+			p.publicAfter = time.Time{}
+		}
+		if end := now.Add(probeInterval); end.After(p.sweepUntil) {
+			p.sweepUntil = end
+		}
+		for addr := range p.targets {
+			if addr != cur && isPublicV4(addr.Addr()) && now.Before(p.publicAfter) {
+				continue
+			}
+			add(addr)
+		}
+		return list
+	}
+	if best != nil {
+		fastPrivate := p.unbeatablePrivate(best)
+		if fastPrivate {
+			p.nextSweep = time.Time{}
+		} else if !p.nextSweep.IsZero() && !now.Before(p.nextSweep) {
+			p.nextSweep = now.Add(p.t.sweepEvery)
+			if p.hasLiveBackup(best.remote) {
+				p.sweepUntil = now.Add(sweepTime)
+			}
 		}
 		if !now.Before(p.sweepUntil) {
 			if now.Before(p.nextBeat) {
@@ -661,9 +808,42 @@ func (p *Path) due(now time.Time) []probe {
 			add(best.remote)
 			return list
 		}
+		add(best.remote)
+		for addr, t := range p.targets {
+			if addr == best.remote {
+				continue
+			}
+			if fastPrivate && !addr.Addr().IsPrivate() {
+				continue
+			}
+			if isPublicV4(addr.Addr()) && now.Before(p.publicAfter) {
+				continue
+			}
+			if t.misses >= maxMisses {
+				continue
+			}
+			add(addr)
+			if now.Sub(t.heard) > staleLimit {
+				t.misses++
+			}
+		}
+		return list
 	}
-	for addr := range p.targets {
+	for addr, t := range p.targets {
+		if isPublicV4(addr.Addr()) && now.Before(p.publicAfter) {
+			continue
+		}
+		if !t.nextProbe.IsZero() && now.Before(t.nextProbe) {
+			continue
+		}
 		add(addr)
+		if now.Sub(t.heard) > staleLimit {
+			t.misses++
+			if t.misses >= maxMisses {
+				wait := min(probeInterval<<min(t.misses-maxMisses+1, 4), maxProbeWait)
+				t.nextProbe = now.Add(wait)
+			}
+		}
 	}
 	return list
 }
