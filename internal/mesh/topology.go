@@ -204,8 +204,8 @@ func (n *Node) Topology() wire.Topology {
 	nodes[self.ID].Reachable, nodes[self.ID].Route = true, []string{self.ID}
 	for _, node := range nodes {
 		if node.ID != self.ID {
-			node.Direct = n.packetPeer(node.ID).direct.Load() != nil
 			node.Via = n.PacketRelay(node.ID)
+			node.Direct = node.Via == "" && n.packetPeer(node.ID).direct.Load() != nil
 		}
 		topo.Nodes = append(topo.Nodes, *node)
 	}

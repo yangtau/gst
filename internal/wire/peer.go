@@ -26,8 +26,8 @@ const (
 	// with the caller.
 	MethodDirectTrace = "direct.trace"
 	// MethodRelayOffer ("relay.offer") takes a RelayOffer and returns a
-	// RelayChoice: the two nodes, which found no UDP path between them,
-	// send each other's packets through the relay that the callee picks.
+	// RelayChoice: the two nodes, which found no UDP path between them or
+	// a poor one, send each other packets the way that the callee picks.
 	MethodRelayOffer = "relay.offer"
 	// MethodNetPrefixes ("net.prefixes") takes no params and returns
 	// UsedPrefixes: what the subnet of the virtual network must not overlap
@@ -144,23 +144,33 @@ type DirectEvent struct {
 	Text string    `json:"text"`
 }
 
-// RelayOffer names the relays that the caller has a UDP path to.
+// Quality is how well a UDP path, or a way over several, carries packets.
+type Quality struct {
+	RTTMS float64 `json:"rtt_ms"`         // the round trip, in milliseconds
+	Loss  float64 `json:"loss,omitempty"` // the share of round trips lost, 0 to 1
+}
+
+// RelayOffer names the relays that the caller has a UDP path to. With
+// Direct, a UDP path between the two nodes runs, and the callee compares
+// the ways through the relays with it.
 type RelayOffer struct {
 	Relays []RelayLeg `json:"relays"`
+	Direct *Quality   `json:"direct,omitempty"` // as the caller measures it
 }
 
-// RelayLeg is a relay, and the round trip of a node's UDP path to it, in
-// milliseconds.
+// RelayLeg is a relay, and the quality of a node's UDP path to it.
 type RelayLeg struct {
-	Node  string  `json:"node"` // its id
-	RTTMS float64 `json:"rtt_ms"`
+	Node string `json:"node"` // its id
+	Quality
 }
 
-// RelayChoice is the relay that the callee of relay.offer picked: of those
-// that both nodes have a UDP path to, the one with the shortest way
-// through it.
+// RelayChoice is the way that the callee of relay.offer picked for both
+// nodes: the best relay of those that both have a UDP path to, or, when the
+// offer named the UDP path between the two, that path.
 type RelayChoice struct {
-	Node string `json:"node"`
+	Node   string   `json:"node,omitempty"`   // the relay; empty for the UDP path between the two
+	Relay  *Quality `json:"relay,omitempty"`  // of the way through the best relay
+	Direct *Quality `json:"direct,omitempty"` // as the callee measures it; nil when it did not compare, as an earlier gst
 }
 
 // DirectOffer is one node's side of a try at a UDP path: in the params of

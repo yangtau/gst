@@ -13,12 +13,13 @@ import (
 const directInterval = 5 * time.Second
 
 // The virtual network sends packets between nodes that may have no link
-// between them. A node's own packets take the UDP path to the other node
-// when there is one, else the UDP paths of a relay that the two nodes
-// agreed on (relay.go), and otherwise go as routed messages along the SSH
-// links, which works wherever the mesh does. They need no protection from
-// the mesh: WireGuard encrypts them end to end, so the nodes on the way
-// see only ciphertext, and packets lost here count as lost on a network.
+// between them. A node's own packets take the UDP paths of a relay when the
+// two nodes agreed on one, as they have no UDP path between them or a poor
+// one (relay.go), else the UDP path to the other node when there is one, and
+// otherwise go as routed messages along the SSH links, which works wherever
+// the mesh does. They need no protection from the mesh: WireGuard encrypts
+// them end to end, so the nodes on the way see only ciphertext, and packets
+// lost here count as lost on a network.
 // Traffic also asks for a UDP path, so that packets move to UDP as soon
 // as they can.
 
@@ -28,12 +29,19 @@ type packetPeer struct {
 	direct atomic.Pointer[direct.Path] // the UDP path; nil while there is none
 	asked  atomic.Int64                // when traffic last asked for a UDP path, in Unix nanoseconds
 
-	// The relay that packets go through while there is no UDP path; see
-	// relay.go. Times are in Unix nanoseconds.
+	// The relay that packets go through; see relay.go. Times are in Unix
+	// nanoseconds.
 	relay      atomic.Pointer[string] // its id; nil while there is none
-	relayHeard atomic.Int64           // when a packet last came back through it, or the nodes agreed on it
-	relayAsked atomic.Int64           // when the latest try at one started
-	relayFails atomic.Int32           // tries that failed in a row
+	relaySent  atomic.Int64           // when a packet was last to go through it
+	relayHeard atomic.Int64           // when a packet last came back through it, or was first to go after a pause
+	relayAsked atomic.Int64           // when the latest try at one without a UDP path started
+	relayFails atomic.Int32           // those tries that failed in a row
+
+	// Comparing the UDP path with a relay; Node.mu guards these.
+	compare      directWait    // when to compare them again
+	comparedCost time.Duration // of the UDP path, when it last stayed the way
+	relayStay    time.Duration // how long packets stay on the relay before the UDP path may take them back
+	directSince  time.Time     // when it last did
 
 	writeErrors atomic.Uint64 // packets that UDP could not send
 	queueDrops  atomic.Uint64 // packets lost as the links' queue was full
@@ -70,14 +78,12 @@ func (n *Node) deliver(node string, packet []byte) {
 // keep packet.
 func (n *Node) SendPacket(id string, packet []byte) {
 	p := n.packetPeer(id)
-	if c := p.direct.Load(); c != nil {
-		err := c.WritePacket(packet)
-		if err == nil {
-			return
-		}
-		p.writeErrors.Add(1) // Such as a network gone: the links may still lead there.
+	relay := p.relay.Load()
+	relayed := relay != nil && n.relayPacket(p, relay, packet)
+	if !relayed && p.directPacket(packet) {
+		return
 	}
-	if !n.relayPacket(p, packet) && !n.router.SendPacket(id, packet) {
+	if !relayed && !n.router.SendPacket(id, packet) {
 		p.queueDrops.Add(1)
 	}
 	now := time.Now().UnixNano()
@@ -87,14 +93,27 @@ func (n *Node) SendPacket(id string, packet []byte) {
 	}
 }
 
+// directPacket sends packet over the UDP path, and reports whether it went.
+func (p *packetPeer) directPacket(packet []byte) bool {
+	path := p.direct.Load()
+	if path == nil {
+		return false
+	}
+	if path.WritePacket(packet) != nil {
+		p.writeErrors.Add(1) // Such as a network gone: the links may still lead there.
+		return false
+	}
+	return true
+}
+
 // PacketWay tells how packets go to node id now: wire.WayDirect,
 // wire.WayUDPRelay, wire.WayRelay, or empty when none leads there.
 func (n *Node) PacketWay(id string) string {
 	switch {
-	case n.packetPeer(id).direct.Load() != nil:
-		return wire.WayDirect
 	case n.PacketRelay(id) != "":
 		return wire.WayUDPRelay
+	case n.packetPeer(id).direct.Load() != nil:
+		return wire.WayDirect
 	case n.router.Reaches(id):
 		return wire.WayRelay
 	}
@@ -102,9 +121,10 @@ func (n *Node) PacketWay(id string) string {
 }
 
 // PacketEndpoint returns the IP:port that packets to node id go to, when
-// they go over UDP. It holds an address, so it stays out of the log.
+// they go over the UDP path to it. It holds an address, so it stays out of
+// the log.
 func (n *Node) PacketEndpoint(id string) string {
-	if c := n.packetPeer(id).direct.Load(); c != nil {
+	if c := n.packetPeer(id).direct.Load(); c != nil && n.PacketRelay(id) == "" {
 		return c.Remote()
 	}
 	return ""

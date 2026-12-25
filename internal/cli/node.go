@@ -76,7 +76,7 @@ with the shortest way through it.`,
 				return err
 			}
 			if node.Relay {
-				fmt.Fprintln(a.stdout, "This machine is a relay: machines with no direct path to each other send through it.")
+				fmt.Fprintln(a.stdout, "This machine is a relay: machines with no direct path to each other, or a poor one, send through it.")
 			} else {
 				fmt.Fprintln(a.stdout, "This machine is no relay. Make it one with `gst relay on`.")
 			}

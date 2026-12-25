@@ -218,7 +218,7 @@ type TopoNode struct {
 	Software  string    `json:"software,omitempty"`
 	Reachable bool      `json:"reachable"`        // the SSH links lead to it now
 	Route     []string  `json:"route,omitempty"`  // node ids from this node, for reachable nodes
-	Direct    bool      `json:"direct,omitempty"` // this node has a UDP path to it
+	Direct    bool      `json:"direct,omitempty"` // this node's packets to it go over the UDP path to it
 	Via       string    `json:"via,omitempty"`    // the id of the relay that this node's packets to it go through
 	Relay     bool      `json:"relay,omitempty"`  // it relays
 	Seen      time.Time `json:"seen,omitzero"`    // when it was last known online; zero for this node

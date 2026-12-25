@@ -112,6 +112,7 @@ type Path struct {
 	sweepUntil  time.Time
 	nextSweep   time.Time
 	nextBeat    time.Time
+	beats       beats           // of the address in use; see Quality
 	sendErrors  map[string]bool // the kinds of error of probes that did not leave, each told once
 }
 
@@ -386,6 +387,7 @@ func (p *Path) remeasure(now time.Time) {
 		t.misses = 0
 		t.nextProbe = time.Time{}
 	}
+	p.beats = beats{}
 	p.staggerPublic(now)
 	p.sweepUntil = now.Add(sweepTime)
 	if p.publicAfter.After(now) {
@@ -462,6 +464,7 @@ func (p *Path) answered(addr, source netip.AddrPort, local netip.Addr, rtt time.
 	t.nextProbe = time.Time{}
 	p.t.allow(source, p)
 	p.heard.Store(now.UnixNano())
+	p.beats.answered(addr, now.Add(-rtt))
 	events := p.record(addr, local, rtt, confirmed, now)
 	t = p.targets[addr]
 	tell := t != nil && !t.confirmed && (t.local == local || !local.IsValid())
@@ -755,6 +758,9 @@ func (p *Path) due(now time.Time) []probe {
 	var list []probe
 	var locals []netip.Addr // to try besides the system's pick
 	add := func(addr netip.AddrPort) {
+		if addr == cur {
+			p.beats.sent(cur, now)
+		}
 		if t := p.targets[addr]; t != nil && now.Sub(t.heard) <= staleLimit {
 			list = append(list, probe{*newPair(t.local, addr), true})
 			return
@@ -879,19 +885,6 @@ func (p *Path) Remote() string {
 		return best.remote.String()
 	}
 	return ""
-}
-
-// RTT returns the round trip between the pair of addresses in use, smoothed;
-// false while there is no pair, or nothing measured it yet, as when the
-// other side's probes confirmed it.
-func (p *Path) RTT() (time.Duration, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	t := p.targets[bestRemote(p.best.Load())]
-	if t == nil || t.samples == 0 {
-		return 0, false
-	}
-	return t.rtt, true
 }
 
 // Done is closed when the path ends.

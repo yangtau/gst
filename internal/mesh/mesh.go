@@ -93,6 +93,8 @@ type Node struct {
 	directIdle  time.Duration                 // see runDirect
 	relayTries  map[string]bool               // the nodes that a try at a relay to runs; see relay.go
 
+	quality func(*direct.Path) (direct.Quality, bool) // Path.Quality, but in tests
+
 	relaying     atomic.Bool                  // this node relays
 	subnetPrefix atomic.Pointer[netip.Prefix] // of the virtual network; nil off it
 	onPacket     atomic.Pointer[func(node string, packet []byte)]
@@ -123,6 +125,7 @@ func New(cfg Config) *Node {
 		directPrev:  map[string][]wire.DirectEvent{},
 		directIdle:  directIdle,
 		relayTries:  map[string]bool{},
+		quality:     (*direct.Path).Quality,
 	}
 	route.Handle(n.router, wire.MethodPeerPing, func(context.Context, string, struct{}) (any, error) { return n.Self(), nil })
 	route.Handle(n.router, wire.MethodDirectOffer, n.serveOffer)
@@ -208,11 +211,10 @@ func (n *Node) Changed() <-chan struct{} {
 func (n *Node) notifyChanges() {
 	var direct []string
 	n.packets.Range(func(id, peer any) bool {
-		p := peer.(*packetPeer)
-		if p.direct.Load() != nil {
+		if relay := n.PacketRelay(id.(string)); relay != "" {
+			direct = append(direct, id.(string)+">"+relay)
+		} else if peer.(*packetPeer).direct.Load() != nil {
 			direct = append(direct, id.(string))
-		} else if relay := p.relay.Load(); relay != nil {
-			direct = append(direct, id.(string)+">"+*relay)
 		}
 		return true
 	})

@@ -34,9 +34,10 @@ const (
 //
 // A path is no link: it carries only packets, those of its two nodes and,
 // when one of them relays, those between the other and a third (relay.go),
-// no calls and no table, and the table says nothing of it. It is a shortcut for packets between nodes of the network, so it outlives
-// the links, as when the machine between its two nodes sleeps, and ends
-// when the other node is removed from the network.
+// no calls and no table, and the table says nothing of it. It is a
+// shortcut for packets between nodes of the network, so it outlives the
+// links, as when the machine between its two nodes sleeps, and ends when the
+// other node is removed from the network.
 
 // EnableDirect lets this node find and accept UDP paths on network until
 // ctx is done.
@@ -154,6 +155,7 @@ func (n *Node) startOver(ctx context.Context, network direct.Network, old *direc
 	n.mu.Lock()
 	links := slices.Collect(maps.Keys(n.links))
 	clear(n.directWaits)
+	n.compareAnew()
 	for _, try := range n.directTries {
 		try.cancel()
 	}
@@ -201,6 +203,7 @@ func (n *Node) addressesChanged(ctx context.Context, change direct.Change) {
 	}
 	n.mu.Lock()
 	clear(n.directWaits)
+	n.compareAnew()
 	close(n.readdressed)
 	n.readdressed = make(chan struct{})
 	n.mu.Unlock()
@@ -492,7 +495,9 @@ func (n *Node) serveOffer(_ context.Context, from string, offer wire.DirectOffer
 // path again. Sending is the sign of traffic both ways: WireGuard answers
 // what it receives within 10 seconds, with a keepalive if it has nothing
 // else to send. A path that the links do not lead around stays, as it is
-// then the only way to the node.
+// then the only way to the node. A path that a relay stands in for, as it
+// carries packets better, counts what goes through the relay as its own: it
+// stays to be measured, for the packets to come back to it (relay.go).
 func (n *Node) runDirect(id string, path *direct.Path, try *directTry) {
 	n.mu.Lock()
 	delete(n.directWaits, id)
@@ -532,11 +537,12 @@ func (n *Node) runDirect(id string, path *direct.Path, try *directTry) {
 			n.trace(id, "%s", why)
 			return
 		case <-idle.C:
-			if path.Idle() >= n.directIdle && n.router.Reaches(id) {
+			if min(path.Idle(), n.packetPeer(id).relayIdle()) >= n.directIdle && n.router.Reaches(id) {
 				n.log.Printf("UDP path to %s: idle, closed", n.nodeName(id))
 				n.trace(id, "nothing sent for %s: closed until traffic comes", n.directIdle)
 				return
 			}
+			n.tryRelay(id)
 		}
 	}
 }

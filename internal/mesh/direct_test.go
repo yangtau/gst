@@ -36,12 +36,13 @@ func hasDirect(n *Node, id string) bool {
 	return n.packetPeer(id).direct.Load() != nil
 }
 
-// goDirect sets up a UDP path between a and c, which reach each other.
-func goDirect(t *testing.T, a, c *Node) {
+// goDirect sets up a UDP path between a and b, which reach each other.
+func goDirect(t *testing.T, a, b *Node) {
 	t.Helper()
-	waitFor(t, "a reaches c", func() bool { n, _ := findTopo(a.Topology(), nid("c")); return n.Reachable })
-	a.tryDirect(nid("c"))
-	waitFor(t, "the path runs", func() bool { return hasDirect(a, nid("c")) && hasDirect(c, nid("a")) })
+	aID, bID := a.Self().ID, b.Self().ID
+	waitFor(t, "one reaches the other", func() bool { n, _ := findTopo(a.Topology(), bID); return n.Reachable })
+	a.tryDirect(bID)
+	waitFor(t, "the path runs", func() bool { return hasDirect(a, bID) && hasDirect(b, aID) })
 }
 
 // wg makes a packet that looks like WireGuard's, as UDP paths only carry

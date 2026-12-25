@@ -346,6 +346,52 @@ func TestNetRelay(t *testing.T) {
 	a.waitPing(address)
 }
 
+// Two machines whose UDP path loses packets send through a machine that
+// relays, and over their path again once a relay is no better: here, as
+// there is none any more.
+func TestNetRelayOverAPoorPath(t *testing.T) {
+	t.Parallel()
+	a, b, c := startNode(t), startNode(t), startNode(t)
+	a.direct, b.direct, c.direct = true, true, true
+	link3(t, a, b, c)
+	b.mustGst("relay", "on")
+	for _, n := range []*node{a, b, c} {
+		n.installHelper()
+	}
+	a.waitNet(2)
+	b.waitNet(2)
+	address := c.waitNet(2).Address
+	for _, rule := range [][]string{
+		{"iptables", "-A", "OUTPUT", "-p", "udp", "-d", c.ip, "-m", "statistic", "--mode", "random", "--probability", "0.3", "-j", "DROP"},
+		{"ip6tables", "-A", "OUTPUT", "-p", "udp", "-j", "DROP"},
+		{"ip6tables", "-A", "INPUT", "-p", "udp", "-j", "DROP"},
+	} {
+		if out, err := a.exec("root", rule...); err != nil {
+			t.Fatalf("%v: %v: %s", rule, err, out)
+		}
+	}
+	ways := func(way string) func() bool {
+		return func() bool {
+			a.pingable(address)
+			for n, peer := range map[*node]string{a: "c", c: "a"} {
+				if !slices.ContainsFunc(n.net().Peers, func(p wire.NetPeer) bool { return p.Name == peer && p.Way == way }) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	eventually(t, 60*time.Second, "a and c do not send directly", ways(wire.WayDirect))
+	start := time.Now()
+	eventually(t, 120*time.Second, "a and c do not leave the poor path", ways(wire.WayUDPRelay))
+	t.Logf("through the relay after %s", time.Since(start).Round(time.Millisecond))
+	if out := a.mustGst("ping", "c", "-c", "10", "-v"); strings.Count(out, "): relay via b over UDP, ") < 10 || !strings.Contains(out, "compared: direct ") {
+		t.Fatalf("gst ping: %s", out)
+	}
+	b.mustGst("relay", "off")
+	eventually(t, 10*time.Second, "a and c do not send directly without the relay", ways(wire.WayDirect))
+}
+
 // Packets take UDP when a UDP path comes up, fall back to SSH within
 // seconds when UDP stops working, and return when it works again.
 func TestNetDirect(t *testing.T) {
