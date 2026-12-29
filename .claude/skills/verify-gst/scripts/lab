@@ -1,0 +1,375 @@
+#!/usr/bin/env bash
+# A disposable gst network for verification: three containers, a, b, and c,
+# that each run a real sshd and the gst built from this checkout. Nothing of
+# gst runs on this machine. SKILL.md next to this directory says how to use it.
+set -euo pipefail
+
+usage() {
+	cat <<'USAGE'
+usage: lab up [--bare] [--no-direct]   build gst, start a, b, and c; without --bare, link a -> b <- c
+       lab doctor                      say whether the run is worth driving; changes nothing
+       lab gst NODE ARG...             run gst on NODE, as a user would, and record it
+       lab until SECONDS REGEX NODE ARG...      repeat `gst ARG...` on NODE until its output matches
+       lab until-not SECONDS REGEX NODE ARG...  repeat it until it succeeds and does not match
+       lab sh NODE SCRIPT              run a shell script on NODE as gst's user, and record it
+       lab root NODE SCRIPT            the same as root
+       lab start NODE SCRIPT           run a script in the background on NODE, until `lab down`
+       lab proxy NODE                  open a SOCKS5 proxy on 127.0.0.1 whose connections leave from NODE
+       lab runs                        list the live runs
+       lab down                        keep the logs as evidence, and remove everything else of the run
+GST_VERIFY_RUN names the run when several are live; GST_VERIFY_DIR replaces /tmp/gst-verify.
+USAGE
+	exit 2
+}
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
+base=${GST_VERIFY_DIR:-/tmp/gst-verify}
+nodes="a b c"
+die() { echo "lab: $*" >&2; exit 1; }
+
+# --- The container runtime ---
+
+find_runtime() {
+	rt=${CONTAINER_RUNTIME:-}
+	[ -n "$rt" ] && return
+	local candidates="podman docker" c
+	[ "$(uname)" = Darwin ] && candidates="container podman docker"
+	for c in $candidates; do
+		if command -v "$c" >/dev/null; then rt=$c; return; fi
+	done
+	die "no container runtime found; install podman, docker, or container"
+}
+
+# limit SECONDS CMD...: Apple's container hangs instead of failing when its
+# service is broken.
+limit() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }
+
+require_runtime() {
+	limit 15 "$rt" image ls >/dev/null 2>&1 && return
+	if [ "$(basename "$rt")" = container ]; then
+		local install=
+		command -v brew >/dev/null && install=" --install-root $(brew --prefix)/opt/container"
+		die "the container service does not answer. Ask the user, then run: container system start$install --disable-kernel-install --timeout 30"
+	fi
+	die "$rt does not answer; start it"
+}
+
+# The image of the integration tests, tagged as integration/harness_test.go does.
+require_image() {
+	image=localhost/ssh-tunnel-sshd:$( (cd "$repo/integration/sshd" && printf %s "${IT_BASE_IMAGE:-}" | cat - Containerfile sshd_config systemctl) | shasum -a 256 | cut -c1-12)
+	limit 15 "$rt" image inspect "$image" >/dev/null 2>&1 && return
+	die "the sshd image is missing. Ask the user, then run: cd $repo/integration && $rt build${IT_BASE_IMAGE:+ --build-arg BASE_IMAGE=$IT_BASE_IMAGE}${IT_APT_MIRROR:+ --build-arg APT_MIRROR=$IT_APT_MIRROR} -f sshd/Containerfile -t $image sshd"
+}
+
+# --- The run ---
+
+live_runs() {
+	local d
+	for d in "$base"/*/; do
+		if [ -f "$d/scratch/containers" ]; then basename "$d"; fi
+	done
+}
+
+open_run() {
+	local id=${GST_VERIFY_RUN:-} live
+	if [ -z "$id" ]; then
+		live=$(live_runs)
+		case $(printf '%s' "$live" | grep -c .) in
+		0) die "no live run; start one with: lab up" ;;
+		1) id=$live ;;
+		*) die "several live runs; set GST_VERIFY_RUN to yours: "$live ;;
+		esac
+	fi
+	run=$base/$id
+	[ -f "$run/scratch/containers" ] || die "run $id is not live"
+	evidence=$run/evidence scratch=$run/scratch
+	rt=$(cat "$scratch/runtime") direct=$(cat "$scratch/direct")
+}
+
+box() { echo "gst-verify-$(basename "$run")-$1"; }
+
+check_node() { case " $nodes " in *" $1 "*) ;; *) die "no machine $1; there are: $nodes" ;; esac; }
+
+# on NODE USER CMD...: runs a command in a container, with the environment
+# that gst's user, tunnel, has there.
+on() {
+	local node=$1 user=$2 home=/root
+	shift 2
+	[ "$user" = tunnel ] && home=/home/tunnel
+	"$rt" exec -u "$user" "$(box "$node")" env HOME=$home GST_DIRECT="$direct" "$@"
+}
+
+put() { # NODE USER MODE PATH <data
+	"$rt" exec -i -u "$2" "$(box "$1")" sh -c 'umask 077 && cat >"$1" && chmod "$2" "$1"' sh "$4" "$3"
+}
+
+# record LABEL CMD...: runs CMD, shows it, and appends it to the transcript.
+record() {
+	local label=$1 tmp code=0
+	shift
+	tmp=$(mktemp -d "$scratch/rec.XXXXXX")
+	"$@" >"$tmp/out" 2>"$tmp/err" </dev/null || code=$?
+	{
+		echo "=== $(date +%H:%M:%S) $label"
+		cat "$tmp/out"
+		sed 's/^/[stderr] /' "$tmp/err"
+		echo "[exit $code]"
+		echo
+	} >"$tmp/entry"
+	cat "$tmp/entry" >>"$evidence/transcript.txt"
+	cat "$tmp/out"
+	cat "$tmp/err" >&2
+	rm -rf "$tmp"
+	return $code
+}
+
+# What the build is made of; doctor compares it with the checkout.
+fingerprint() (
+	cd "$repo"
+	parts=(cmd internal integration/ithelper go.mod go.sum ':(exclude)*_test.go')
+	{
+		git rev-parse HEAD
+		git diff HEAD -- "${parts[@]}"
+		git ls-files -z -o --exclude-standard -- "${parts[@]}" | xargs -0 cat /dev/null
+	} | shasum -a 256 | cut -c1-16
+)
+
+build() (
+	cd "$repo"
+	arch=$(uname -m)
+	case $arch in arm64 | aarch64) arch=arm64 ;; x86_64) arch=amd64 ;; esac
+	script='export GOOS=linux GOARCH=$2 CGO_ENABLED=0
+		go build -o "$1/gst" ./cmd/gst && go build -tags integration -o "$1/gst-it" ./integration/ithelper'
+	if command -v go >/dev/null; then
+		sh -c "$script" sh "$scratch" "$arch"
+	else
+		nix develop -c sh -c "$script" sh "$scratch" "$arch"
+	fi
+) >"$evidence/build.log" 2>&1
+
+start_node() (
+	set -e
+	n=$1
+	size=
+	[ "$(basename "$rt")" = container ] && size="--memory 256M --cpus 1"
+	# shellcheck disable=SC2086
+	limit 180 "$rt" run -d --cap-add SYS_PTRACE --cap-add NET_ADMIN --cap-add NET_RAW $size --name "$(box "$n")" "$image" >"$scratch/$n.run" 2>&1 || { cat "$scratch/$n.run" >&2; exit 1; }
+	on "$n" root sh -c 'for i in $(seq 150); do test -s /etc/ssh/ssh_host_ed25519_key.pub && nc -z 127.0.0.1 22 && exit; sleep 0.2; done; echo "sshd did not start" >&2; exit 1'
+	on "$n" root sh -c "ip -4 -o addr show eth0 | awk '{sub(\"/.*\", \"\", \$4); print \$4; exit}'" >"$scratch/$n.ip"
+	on "$n" root cat /etc/ssh/ssh_host_ed25519_key.pub | cut -d' ' -f1,2 >"$scratch/$n.hostkey"
+	put "$n" root 755 /usr/local/bin/gst <"$scratch/gst"
+	put "$n" root 755 /usr/local/bin/gst-it <"$scratch/gst-it"
+)
+
+# Every machine can log in to every other one, as host-a, host-b, and
+# host-c of its ~/.ssh/config. host-dead passes the checks of gst add, but
+# nothing listens there.
+write_ssh() {
+	local n ip
+	for n in $nodes; do
+		ip=$(cat "$scratch/$n.ip")
+		printf 'Host host-%s\n  HostName %s\n  User tunnel\n  IdentityFile ~/.ssh/id_lab\n  IdentitiesOnly yes\n  ConnectTimeout 10\n' "$n" "$ip" >>"$scratch/ssh_config"
+		echo "$ip $(cat "$scratch/$n.hostkey")" >>"$scratch/known_hosts"
+	done
+	ip=$(cat "$scratch/b.ip")
+	printf 'Host host-dead\n  HostName %s\n  Port 2222\n  User tunnel\n  IdentityFile ~/.ssh/id_lab\n  IdentitiesOnly yes\n  ConnectTimeout 10\n' "$ip" >>"$scratch/ssh_config"
+	echo "[$ip]:2222 $(cat "$scratch/b.hostkey")" >>"$scratch/known_hosts"
+}
+
+join_node() (
+	set -e
+	n=$1
+	put "$n" tunnel 600 /home/tunnel/.ssh/id_lab <"$scratch/id_lab"
+	put "$n" tunnel 600 /home/tunnel/.ssh/authorized_keys <"$scratch/id_lab.pub"
+	put "$n" tunnel 600 /home/tunnel/.ssh/known_hosts <"$scratch/known_hosts"
+	put "$n" tunnel 600 /home/tunnel/.ssh/config <"$scratch/ssh_config"
+	record "$n\$ gst name $n" on "$n" tunnel gst name "$n"
+	record "$n\$ gst up" on "$n" tunnel gst up
+	# What gst up runs through sudo, which the image does not have.
+	record "$n# gst install --user tunnel" on "$n" root gst install --user tunnel
+	# gst status shows a gst IP before the interface exists, so ask the daemon.
+	on "$n" tunnel sh -c 'for i in $(seq 60); do gst-it call daemon.status | grep -q "\"interface\":\"gst0\"" && exit; sleep 0.5; done; echo "no interface" >&2; exit 1'
+)
+
+each() { # runs a function for all the machines at once
+	local n pids= failed=
+	for n in $nodes; do "$1" "$n" & pids="$pids $!"; done
+	for n in $pids; do wait "$n" || failed=1; done
+	[ -z "$failed" ]
+}
+
+poll() { # WANT SECONDS REGEX NODE ARG...: WANT is match or no-match
+	local want=$1 seconds=$2 regex=$3 node=$4 end out code
+	shift 4
+	end=$((SECONDS + seconds))
+	while :; do
+		code=0
+		out=$(on "$node" tunnel gst "$@" 2>&1 </dev/null) || code=$?
+		if printf '%s\n' "$out" | grep -qE -- "$regex"; then
+			[ $want = match ] && break
+		else
+			[ $want = no-match ] && [ $code = 0 ] && break
+		fi
+		if [ $SECONDS -ge $end ]; then
+			record "$node: TIMED OUT after ${seconds}s, wanted $want of /$regex/" sh -c 'printf "%s\n" "$1"; exit 1' sh "$out" || true
+			return 1
+		fi
+		sleep 0.5
+	done
+	record "$node\$ gst $* (until $want of /$regex/)" sh -c 'printf "%s\n" "$1"; exit "$2"' sh "$out" "$code" || true
+}
+
+up() {
+	local bare= direct_flag=on id began=$SECONDS
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--bare) bare=1 ;;
+		--no-direct) direct_flag=off ;;
+		*) usage ;;
+		esac
+		shift
+	done
+	find_runtime
+	require_runtime
+	require_image
+	id=$(date +%m%d-%H%M%S)-$$
+	run=$base/$id evidence=$base/$id/evidence scratch=$base/$id/scratch direct=$direct_flag
+	(umask 077 && mkdir -p "$evidence" "$scratch")
+	echo "$rt" >"$scratch/runtime"
+	echo "$direct" >"$scratch/direct"
+	for n in $nodes; do box "$n"; done >"$scratch/containers"
+	trap 'echo "lab: up failed; cleaning up" >&2; down >&2' EXIT
+	fingerprint >"$scratch/fingerprint"
+	build || { tail -20 "$evidence/build.log" >&2; die "the build failed"; }
+	ssh-keygen -q -t ed25519 -N '' -C gst-verify -f "$scratch/id_lab"
+	{
+		echo "run: $id"
+		echo "commit: $(git -C "$repo" rev-parse HEAD)"
+		echo "uncommitted changes in the build:"
+		git -C "$repo" status --short -- cmd internal go.mod go.sum ':(exclude)*_test.go'
+		echo "gst sha256: $(shasum -a 256 <"$scratch/gst" | cut -d' ' -f1)"
+		echo "image: $image ($rt)"
+		echo "GST_DIRECT: $direct"
+	} >"$evidence/run.txt"
+	each start_node || die "a machine did not start"
+	write_ssh
+	each join_node >/dev/null 2>&1 || die "a machine did not come up; see $evidence/transcript.txt"
+	if [ -z "$bare" ]; then
+		record 'a$ gst add host-b' on a tunnel gst add host-b >/dev/null || die "a cannot add b"
+		record 'c$ gst add host-b' on c tunnel gst add host-b >/dev/null || die "c cannot add b"
+		poll match 60 '^reply from c ' a ping c -c 1 >/dev/null || die "a does not reach c"
+		poll match 60 '^reply from a ' c ping a -c 1 >/dev/null || die "c does not reach a"
+	fi
+	trap - EXIT
+	echo "ready after $((SECONDS - began))s: run $id"
+	echo "evidence: $evidence"
+}
+
+doctor() {
+	local bad= n sha want state
+	say() { printf '%-5s %s\n' "$1" "$2"; [ "$1" != FAIL ] || bad=1; }
+	say ok "run $(basename "$run"), GST_DIRECT=$direct"
+	if ! limit 15 "$rt" image ls >/dev/null 2>&1; then
+		say FAIL "$rt does not answer"
+		return 1
+	fi
+	if [ "$(fingerprint)" = "$(cat "$scratch/fingerprint")" ]; then
+		say ok "gst was built from the checkout as it is now"
+	else
+		say FAIL "the checkout changed since the build: run lab down, then lab up"
+	fi
+	want=$(shasum -a 256 <"$scratch/gst" | cut -d' ' -f1)
+	for n in $nodes; do
+		# The daemon's own executable, not the one in PATH.
+		sha=$(on "$n" root sh -c 'sha256sum "/proc/$(pgrep -o -u tunnel -f "gst daemon")/exe"' 2>/dev/null | cut -d' ' -f1) || true
+		if [ -z "$sha" ]; then
+			say FAIL "$n: no gst daemon"
+			continue
+		fi
+		[ "$sha" = "$want" ] || say FAIL "$n: the daemon is another build"
+		on "$n" root test -S /var/run/gst-net.sock || say FAIL "$n: no network helper"
+		# gst status would restart a daemon of another build; this only asks.
+		state=$(on "$n" tunnel gst-it call daemon.status 2>&1) || true
+		case $state in
+		*'"interface":"gst0"'*) say ok "$n: up, on the network" ;;
+		*) say FAIL "$n: not on the network: $(printf %s "$state" | cut -c1-300)" ;;
+		esac
+	done
+	[ -z "$bad" ]
+}
+
+proxy() {
+	local ip port try
+	ip=$(cat "$scratch/$1.ip")
+	for try in 1 2 3 4 5; do
+		port=$((20000 + RANDOM % 20000))
+		ssh -F /dev/null -N -D "127.0.0.1:$port" -i "$scratch/id_lab" -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes \
+			-o UserKnownHostsFile="$scratch/known_hosts" -o ExitOnForwardFailure=yes -o ConnectTimeout=10 "tunnel@$ip" </dev/null >"$scratch/proxy.log" 2>&1 &
+		local pid=$!
+		for _ in $(seq 50); do
+			if nc -z 127.0.0.1 "$port" 2>/dev/null && kill -0 $pid 2>/dev/null; then
+				echo "$pid" >>"$scratch/proxies"
+				echo "socks5h://127.0.0.1:$port"
+				return
+			fi
+			kill -0 $pid 2>/dev/null || break
+			sleep 0.2
+		done
+		kill $pid 2>/dev/null || true
+	done
+	cat "$scratch/proxy.log" >&2
+	die "no proxy into $1"
+}
+
+down() {
+	local n name pid failed=
+	trap - EXIT
+	for n in $nodes; do
+		on "$n" root sh -c 'tail -n +1 /home/tunnel/.systemctl-shim/*.log /run/systemctl-shim/*.log' >"$evidence/$n.log" 2>/dev/null || true
+	done
+	if [ -f "$scratch/proxies" ]; then
+		while read -r pid; do
+			# Only while the pid is still the ssh that this run started.
+			case $(ps -o command= -p "$pid" 2>/dev/null) in *"$scratch/id_lab"*) kill "$pid" ;; esac
+		done <"$scratch/proxies"
+	fi
+	while read -r name; do
+		limit 30 "$rt" rm --force "$name" >/dev/null 2>"$run/rm.err" ||
+			grep -qiE 'not ?found|no such container|does not exist' "$run/rm.err" || { cat "$run/rm.err" >&2; failed=1; }
+	done <"$scratch/containers"
+	rm -f "$run/rm.err"
+	[ -z "$failed" ] || die "a container is left; fix the runtime and run lab down again"
+	rm -rf "$scratch"
+	echo "removed run $(basename "$run"); evidence kept: $evidence"
+}
+
+[ $# -gt 0 ] || usage
+command=$1
+shift
+case $command in
+up) up "$@" ;;
+runs) live_runs ;;
+doctor | down) [ $# = 0 ] || usage; open_run; $command ;;
+proxy) [ $# = 1 ] || usage; open_run; check_node "$1"; proxy "$1" ;;
+gst)
+	[ $# -ge 2 ] || usage
+	open_run; check_node "$1"; node=$1; shift
+	record "$node\$ gst $*" on "$node" tunnel gst "$@"
+	;;
+sh | root)
+	[ $# = 2 ] || usage
+	open_run; check_node "$1"
+	if [ $command = sh ]; then record "$1\$ $2" on "$1" tunnel sh -c "$2"; else record "$1# $2" on "$1" root sh -c "$2"; fi
+	;;
+start)
+	[ $# = 2 ] || usage
+	open_run; check_node "$1"
+	record "$1\$ $2 &" on "$1" tunnel sh -c 'setsid sh -c "$1" </dev/null >/dev/null 2>&1 &' sh "$2"
+	;;
+until | until-not)
+	[ $# -ge 4 ] || usage
+	open_run; check_node "$3"
+	if [ $command = until ]; then poll match "$@"; else poll no-match "$@"; fi
+	;;
+*) usage ;;
+esac
