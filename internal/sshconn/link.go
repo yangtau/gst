@@ -65,7 +65,7 @@ func (c *linkConn) Steps() string {
 // daemon there (wire.Hello.Seen).
 func (c *linkConn) Remote() netip.Addr { return c.conn.Remote() }
 
-func (c *linkConn) Close() error {
-	c.Session.Close()
-	return c.conn.Close()
-}
+// Close closes the SSH connection, which ends the session too. It does not
+// close the session first: that sends a message, which waits behind a write
+// that is stuck because the server vanished.
+func (c *linkConn) Close() error { return c.conn.Close() }

@@ -35,11 +35,11 @@ type testServer struct {
 }
 
 // commands are what the server runs for exec requests: it echoes the
-// stdin of "cat", writes to stderr and fails for "fail", and prints
-// "gst 0.3.0" for "gst version". Anything else is not found.
+// stdin of "cat" and of a link, writes to stderr and fails for "fail", and
+// prints "gst 0.3.0" for "gst version". Anything else is not found.
 func runCommand(command string, stdin io.Reader, stdout, stderr io.Writer) uint32 {
 	switch command {
-	case "cat":
+	case "cat", LinkCommand:
 		io.Copy(stdout, stdin)
 	case "fail":
 		io.WriteString(stderr, "error: first line\nsecond line\n")
