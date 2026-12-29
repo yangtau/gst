@@ -1,6 +1,7 @@
 #!/bin/sh
 # Print the id of an iPhone simulator with the newest iOS that this Xcode
-# has, for xcodebuild's -destination and for simctl.
+# has, for xcodebuild's -destination and for simctl: one that is booted, so
+# that a second one does not take its memory too, or else a Pro.
 set -eu
 xcrun simctl list devices available -j | python3 -c '
 import json, sys
@@ -15,9 +16,10 @@ def order(runtime):
     return version, not parts
 runtimes = sorted((r for r in devices if "iOS" in r), key=order)
 for runtime in reversed(runtimes):
-    for device in devices[runtime]:
-        if device["name"].startswith("iPhone"):
-            print(device["udid"])
-            sys.exit(0)
+    iphones = [d for d in devices[runtime] if d["name"].startswith("iPhone")]
+    if iphones:
+        best = min(iphones, key=lambda d: (d["state"] != "Booted", not d["name"].endswith(" Pro")))
+        print(best["udid"])
+        sys.exit(0)
 sys.exit("no iPhone simulator is installed")
 '

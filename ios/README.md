@@ -46,7 +46,7 @@ The texts of the app are in `App/Localizable.xcstrings`, in English and Simplifi
 
 ## Tests
 
-The scheme's tests run in the simulator, with `xcodebuild -project ios/Gst.xcodeproj -scheme Gst -destination 'platform=iOS Simulator,name=…' test` on a Mac:
+The scheme's tests run in the simulator, with `xcodebuild -project ios/Gst.xcodeproj -scheme Gst -destination 'platform=iOS Simulator,name=…' -derivedDataPath ios/build/DerivedData test` on a Mac:
 
 - `Tests/` (GstTests) runs gst's Go code through `Core`: the app's methods, the daemon's start and its answers, and what the app makes of them.
 - `UITests/` (GstUITests) opens every screen on a made-up network, in English and Chinese, light and dark, and checks that it shows. `App/Demo.swift` is that network: a debug build opens on one of its screens with `-GstDemo <screen>` on its command line, and Xcode's previews (`App/Previews.swift`) show the same.
