@@ -85,11 +85,17 @@
       devShells = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          # Nixpkgs has 2.44.1, which knows no .icon documents.
+          xcodegen = pkgs.fetchzip {
+            name = "xcodegen-2.46.0";
+            url = "https://github.com/yonaskolb/XcodeGen/releases/download/2.46.0/xcodegen.zip";
+            hash = "sha256-7NjCsInBjkOL1RqWSaWKGDJxp/gn71rmhTWG2ErHDqA=";
+          };
           # NoCC: nixpkgs' C compiler brings its own xcrun and macOS SDK,
           # which hide Xcode's iOS SDKs from ios/build-core.sh.
           default = pkgs.mkShellNoCC {
             packages = [ pkgs.go_1_26 pkgs.gopls pkgs.gnumake pkgs.openssh ]
-              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.xcodegen ];
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ xcodegen ];
           };
           # The Android SDK is Google's, under its own license, which
           # using this shell accepts; its NDK runs only on x86_64 Linux
