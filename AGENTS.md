@@ -83,7 +83,7 @@ Each version changes for its own reason, and only it:
 - **Release**: `const Release` in `internal/version/version.go`, the single source (`flake.nix`, `ios/build-core.sh`, and `android/app/build.gradle.kts` read it). `make release V=X.Y.Z` sets it, runs the unit tests and vet, commits, and tags `vX.Y.Z`; push yourself. Raise the minor version with `wire.Protocol` or `config.Version`. README and design-doc examples are examples: leave their versions alone.
 - **Commit**: for people only. `gst version` prints it in full with its time; `software` (`gst status`, the handshake) adds it to the release as `+a2ffc87[.dirty]`. It comes from Go's VCS stamp, or in nix, whose source has no `.git`, from `-X internal/version.commit` and `.committed`.
 - **Build**: `daemon.Build`, the executable's SHA-256, is how a gst command decides the daemon runs another gst and restarts it.
-- **App build**: the iOS app's build number (`CURRENT_PROJECT_VERSION`), the count of commits up to HEAD, which `ios/build-core.sh` sets: App Store Connect needs it to grow with each upload.
+- **App build**: the iOS app's build number (`CURRENT_PROJECT_VERSION`), the time of the upload in UTC, which `ios/testflight.sh` sets: App Store Connect needs it to grow with each upload, also when a commit is uploaded again because its build expires.
 - **Protocol**: `wire.Protocol`, raised per the Protocol convention; nodes of different protocols refuse each other, naming both `software`.
 - **Helper**: `tun.HelperVersion`, raised only when the helper's code or the daemon's requests of it change, since updating the helper takes root.
 

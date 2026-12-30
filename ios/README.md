@@ -20,13 +20,13 @@ A VPN does not run in the Simulator: the app starts there and shows its screens,
 
 ## TestFlight
 
-`make testflight` builds the app of the current commit and uploads it to App Store Connect, from where TestFlight installs and updates it on your devices over the air. The app's version is gst's release, and its build number the count of commits up to HEAD, which App Store Connect needs to grow with each upload; so it refuses a tree with changes. Once:
+`make testflight` builds the app of the current commit and uploads it to App Store Connect, from where TestFlight installs and updates it on your devices over the air. The app's version is gst's release, and its build number the time of the upload, since App Store Connect needs it to grow. It refuses a tree with changes: what testers get is a commit. Once:
 
 1. In App Store Connect, add an app with your bundle identifier, and in TestFlight a group of internal testers with yourself in it. Internal testers need no review.
-2. In Users and Access, Integrations, make an API key with the App Manager role. Put its file in `~/.appstoreconnect/private_keys/`, and its key id and issuer id in `Local.xcconfig` as `ASC_KEY_ID` and `ASC_ISSUER_ID`.
+2. In Users and Access, Integrations, make a team API key with the Admin role, which signing with Apple's cloud-managed distribution certificate takes. Put its file in `~/.appstoreconnect/private_keys/`, and its key id and issuer id in `Local.xcconfig` as `ASC_KEY_ID` and `ASC_ISSUER_ID`.
 3. App Store Connect asks each build whether the app uses encryption, unless its Info.plist says: `project.yml` gives the answer for an app that implements standard algorithms, as gst does with WireGuard and SSH, and is not offered in France (`ITSAppUsesNonExemptEncryption`). Check that it holds for you.
 
-A build expires in TestFlight after 90 days.
+A build expires in TestFlight after 90 days. `.github/workflows/testflight.yml` uploads main again every two months, and whenever it is started by hand (`gh workflow run testflight.yml`), so with automatic updates on in TestFlight the app never runs out. It runs `make testflight` with the repository secrets `DEVELOPMENT_TEAM`, `GST_BUNDLE_ID`, `ASC_KEY_ID`, `ASC_ISSUER_ID`, and `ASC_KEY_P8`, the text of the key file. GitHub stops the schedules of a public repository that nobody has pushed to for 60 days, and says so by mail: enable the workflow again then.
 
 ## Layout
 
