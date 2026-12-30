@@ -4,7 +4,7 @@
 -include integration/local.mk
 export CONTAINER_RUNTIME IT_BASE_IMAGE IT_APT_MIRROR IT_BUILD_FLAGS
 
-.PHONY: help build install test test-integration release ios testflight android android-install
+.PHONY: help build install test test-integration release ios testflight adhoc android android-install
 
 help:
 	@printf '%s\n' \
@@ -15,6 +15,7 @@ help:
 	  'make release V=X.Y.Z   set the version, test, commit, and tag' \
 	  'make ios               build the Go code for the iOS app and generate ios/Gst.xcodeproj (on a Mac)' \
 	  'make testflight        build the iOS app of the current commit and upload it to TestFlight' \
+	  'make adhoc             build the iOS app of the current commit for the devices registered with your team' \
 	  'make android           build the Android app, with its Go code, into android/app/build/outputs/apk' \
 	  'make android-install   build the release APK, install it on the phone that adb is connected to, and open it'
 
@@ -39,6 +40,9 @@ ios:
 
 testflight: ios
 	ios/testflight.sh
+
+adhoc: ios
+	ios/testflight.sh adhoc
 
 android:
 	android/build-core.sh

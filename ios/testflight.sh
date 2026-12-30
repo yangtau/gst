@@ -6,14 +6,25 @@
 # ~/.appstoreconnect/private_keys/AuthKey_<ASC_KEY_ID>.p8. The key needs the
 # Admin role: Apple signs with a distribution certificate it keeps itself,
 # and lets no lesser key use it. `make testflight` runs `make ios` first.
+#
+# With the argument `adhoc` (`make adhoc`), nothing is uploaded: the build is
+# signed for the devices registered with the team, as ios/build/adhoc/gst.ipa,
+# and handed to the command that ADHOC_PUBLISH in ios/Local.xcconfig names.
 set -eu
 
+mode=${1:-testflight}
+case $mode in
+testflight) method=app-store-connect destination=upload ;;
+adhoc) method=release-testing destination=export ;;
+*) echo "usage: ios/testflight.sh [adhoc]" >&2; exit 2 ;;
+esac
+
 cd "$(dirname "$0")/.."
-out=ios/build/testflight
+out=ios/build/$mode
 
 # What testers get must be a commit, which the last line names.
 if [ -n "$(git status --porcelain)" ]; then
-	echo "error: commit first: TestFlight gets a commit, and the tree has changes" >&2
+	echo "error: commit first: devices get a commit, and the tree has changes" >&2
 	exit 1
 fi
 
@@ -57,21 +68,30 @@ sign() {
 sign "$app/PlugIns/Tunnel.appex" Tunnel.entitlements
 sign "$app" App.entitlements
 
+options=
+if [ "$mode" = testflight ]; then
+	options='<key>manageAppVersionAndBuildNumber</key><false/><key>testFlightInternalTestingOnly</key><true/>'
+fi
 cat >"$out/ExportOptions.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>method</key><string>app-store-connect</string>
-	<key>destination</key><string>upload</string>
+	<key>method</key><string>$method</string>
+	<key>destination</key><string>$destination</string>
 	<key>teamID</key><string>$team</string>
 	<key>signingStyle</key><string>automatic</string>
-	<key>manageAppVersionAndBuildNumber</key><false/>
-	<key>testFlightInternalTestingOnly</key><true/>
+	$options
 </dict>
 </plist>
 PLIST
 xcodebuild -exportArchive -archivePath "$out/Gst.xcarchive" \
 	-exportOptionsPlist "$out/ExportOptions.plist" -exportPath "$out" -allowProvisioningUpdates \
 	-authenticationKeyPath "$keyfile" -authenticationKeyID "$key" -authenticationKeyIssuerID "$issuer"
+if [ "$mode" = adhoc ]; then
+	echo "built $out/gst.ipa: build $number ($(git rev-parse --short HEAD))"
+	publish=$(setting ADHOC_PUBLISH)
+	[ -z "$publish" ] || "$publish" "$out/gst.ipa"
+	exit 0
+fi
 echo "uploaded build $number ($(git rev-parse --short HEAD)); App Store Connect processes it before TestFlight offers it"

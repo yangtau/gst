@@ -7,8 +7,11 @@ DEVELOPMENT_TEAM = ABCDE12345
 // $(GST_BUNDLE_ID).tunnel, and the app group group.$(GST_BUNDLE_ID).
 GST_BUNDLE_ID = com.example.gst
 
-// For `make testflight` only: an App Store Connect API key, from Users and
+// For `make testflight` and `make adhoc`: an App Store Connect API key, from Users and
 // Access, Integrations, in App Store Connect. The key itself goes in
 // ~/.appstoreconnect/private_keys/AuthKey_<ASC_KEY_ID>.p8.
 // ASC_KEY_ID = ABC123DEF4
 // ASC_ISSUER_ID = 00000000-0000-0000-0000-000000000000
+
+// For `make adhoc`, if you like: a command that gets the path of the .ipa.
+// ADHOC_PUBLISH = /path/to/command

@@ -28,6 +28,10 @@ A VPN does not run in the Simulator: the app starts there and shows its screens,
 
 A build expires in TestFlight after 90 days, so upload again before that, also with nothing new.
 
+## Without TestFlight
+
+`make adhoc` builds the same app for the devices that are registered with your team, as `ios/build/adhoc/gst.ipa`, and uploads nothing. It takes the same API key. The app runs until its provisioning profile expires, within a year. Set `ADHOC_PUBLISH` in `Local.xcconfig` to a command that takes the file, for example one that puts it on a web page of yours: iOS installs an app from an `itms-services://` link to a manifest on an HTTPS site with a valid certificate. Keep that site private, as the file names your devices.
+
 ## Layout
 
 | Path | What |
